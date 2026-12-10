@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=cherrust
+GenericName=Note Taking
+Comment=Plain text hierarchical notes
+Exec=cherrust %f
+Icon=io.github.cherrust
+Categories=Utility;TextEditor;
+MimeType=application/x-cherrust;
+Keywords=notes;markdown;json;tree;
+StartupNotify=true
+StartupWMClass=cherrust
+Terminal=false

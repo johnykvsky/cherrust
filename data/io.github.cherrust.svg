@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e0662f"/>
+      <stop offset="1" stop-color="#9c3418"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg)"/>
+  <!-- a note tree: one parent, two children -->
+  <path d="M38 40 V92 H56 M38 64 H56" fill="none" stroke="#ffd9c4" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="38" cy="36" r="11" fill="#fff"/>
+  <rect x="58" y="31" width="40" height="10" rx="5" fill="#fff"/>
+  <rect x="58" y="59" width="40" height="10" rx="5" fill="#fff"/>
+  <rect x="58" y="87" width="28" height="10" rx="5" fill="#fff"/>
+</svg>

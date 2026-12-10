@@ -1,0 +1,314 @@
+//! Settings, themes and remembered state, all JSON.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::{env, fs};
+
+pub const APP: &str = "cherrust";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// "dark", "light", "auto" (follow the system) or the name of another
+    /// file in the themes folder, without `.json`.
+    pub theme: String,
+    pub editor_font: String,
+    pub editor_font_size: u32,
+    pub tree_font: String,
+    pub tree_font_size: u32,
+    /// Pixels above and below each tree row.
+    pub tree_row_spacing: u32,
+    /// "stars" (filled for nodes with subnodes), "type" or "none".
+    pub tree_icons: String,
+    pub line_wrap: bool,
+    pub line_numbers: bool,
+    pub highlight_current_line: bool,
+    pub auto_indent: bool,
+    /// Enter continues "- ", "1. " and "- [ ] " lists (not in JSON nodes).
+    pub continue_lists: bool,
+    /// Esc closes the app, when nothing else needs the key.
+    pub close_on_escape: bool,
+    pub tab_width: u32,
+    pub spaces_instead_of_tabs: bool,
+    /// Save changes shortly after they are made, and on quit.
+    pub autosave: bool,
+    pub autosave_delay_seconds: u32,
+    pub toolbar: bool,
+    /// Reload the document when another program changes it. Saving checks
+    /// for outside changes in any case.
+    pub watch_file: bool,
+    /// Number of backup copies, 0 turns backups off.
+    pub backups: u32,
+    pub reopen_last_document: bool,
+    /// Action name to key, for example "save": "<Control>s". "" unbinds.
+    pub shortcuts: BTreeMap<String, String>,
+}
+
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("new", ""),
+    ("open", "<Control>o"),
+    ("save", "<Control>s"),
+    ("save-as", "<Control><Shift>s"),
+    ("export-node", ""),
+    ("export-subtree", ""),
+    ("export-all", ""),
+    ("clear-recent", ""),
+    ("quit", "<Control>q"),
+    ("undo", "<Control>z"),
+    ("redo", "<Control>y"),
+    ("delete-line", "<Control>k"),
+    ("duplicate-line", "<Control>d"),
+    ("line-up", "<Alt>Up"),
+    ("line-down", "<Alt>Down"),
+    ("add-node", "<Control>n"),
+    ("add-subnode", "<Control><Shift>n"),
+    ("duplicate-node", "<Control><Shift>d"),
+    ("node-properties", "F2"),
+    ("delete-node", ""),
+    ("trash", ""),
+    ("node-up", "<Shift><Alt>Up"),
+    ("node-down", "<Shift><Alt>Down"),
+    ("node-left", "<Shift><Alt>Left"),
+    ("node-right", "<Shift><Alt>Right"),
+    ("undo-move", ""),
+    ("expand-all", "<Control><Shift>e"),
+    ("collapse-all", "<Control><Shift>l"),
+    ("find", "<Control>f"),
+    ("replace", "<Control>h"),
+    ("find-all", "<Control><Shift>f"),
+    ("find-next", "F3"),
+    ("find-previous", "F4"),
+    ("find-names", "<Control>t"),
+    ("jump", "<Control><Shift>g"),
+    ("toggle-tree", "F9"),
+    ("toggle-focus", "<Control>Tab"),
+    ("toggle-wrap", "<Alt>z"),
+    ("toggle-line-numbers", ""),
+    ("theme-auto", ""),
+    ("theme-light", ""),
+    ("theme-dark", ""),
+    ("toggle-autosave", ""),
+    ("toggle-watch", ""),
+    ("toggle-toolbar", ""),
+    ("icons-stars", ""),
+    ("icons-type", ""),
+    ("icons-none", ""),
+    ("zoom-in", "<Control>plus"),
+    ("zoom-out", "<Control>minus"),
+    ("zoom-reset", "<Control>0"),
+    ("open-config", ""),
+    ("about", ""),
+];
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: "dark".into(),
+            editor_font: "Monospace".into(),
+            editor_font_size: 11,
+            tree_font: "Sans".into(),
+            tree_font_size: 10,
+            tree_row_spacing: 5,
+            tree_icons: "stars".into(),
+            line_wrap: true,
+            line_numbers: true,
+            highlight_current_line: true,
+            auto_indent: true,
+            continue_lists: true,
+            close_on_escape: true,
+            tab_width: 4,
+            spaces_instead_of_tabs: true,
+            autosave: false,
+            autosave_delay_seconds: 1,
+            toolbar: true,
+            watch_file: false,
+            backups: 3,
+            reopen_last_document: true,
+            shortcuts: SHORTCUTS.iter().map(|&(a, k)| (a.to_string(), k.to_string())).collect(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn shortcut(&self, action: &str) -> &str {
+        match self.shortcuts.get(action) {
+            Some(key) => key,
+            None => SHORTCUTS.iter().find(|(a, _)| *a == action).map_or("", |(_, k)| k),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Theme {
+    /// Chooses the dark variant of the widget style.
+    pub dark: bool,
+    pub window_bg: String,
+    pub window_fg: String,
+    pub tree_bg: String,
+    pub tree_fg: String,
+    pub editor_bg: String,
+    pub editor_fg: String,
+    pub selection_bg: String,
+    pub selection_fg: String,
+    pub cursor: String,
+    pub current_line_bg: String,
+    pub line_numbers_bg: String,
+    pub line_numbers_fg: String,
+    pub search_match_bg: String,
+}
+
+pub const LIGHT: &str = include_str!("../../themes/light.json");
+pub const DARK: &str = include_str!("../../themes/dark.json");
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocState {
+    pub expanded: Vec<i64>,
+    pub selected: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+    pub pane: i32,
+    pub tree_visible: bool,
+    pub last_document: Option<PathBuf>,
+    pub documents: BTreeMap<String, DocState>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            width: 1000,
+            height: 700,
+            maximized: false,
+            pane: 250,
+            tree_visible: true,
+            last_document: None,
+            documents: BTreeMap::new(),
+        }
+    }
+}
+
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(fallback))
+        .join(APP)
+}
+
+pub fn config_dir() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config")
+}
+
+pub fn state_dir() -> PathBuf {
+    xdg("XDG_STATE_HOME", ".local/state")
+}
+
+/// Reads a JSON file. `Ok(None)` when it does not exist.
+fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+pub fn write<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.new");
+    fs::write(&tmp, serde_json::to_string_pretty(value)? + "\n")?;
+    fs::rename(tmp, path)
+}
+
+pub struct Config {
+    pub settings: Settings,
+    /// False when settings.json is invalid: it is then never overwritten.
+    pub writable: bool,
+    pub problems: Vec<String>,
+}
+
+impl Config {
+    /// Loads settings, creating the default files on first start.
+    pub fn load() -> Config {
+        let dir = config_dir();
+        let mut config = Config { settings: Settings::default(), writable: true, problems: Vec::new() };
+        for (name, text) in [("light", LIGHT), ("dark", DARK)] {
+            let path = dir.join("themes").join(format!("{name}.json"));
+            if !path.exists()
+                && let Err(e) = fs::create_dir_all(dir.join("themes")).and_then(|_| fs::write(&path, text)) {
+                    config.problems.push(format!("{}: {e}", path.display()));
+                }
+        }
+        match read::<Settings>(&dir.join("settings.json")) {
+            Ok(Some(s)) => config.settings = s,
+            Ok(None) => config.save(),
+            Err(e) => {
+                config.writable = false;
+                config.problems.push(e);
+            }
+        }
+        config
+    }
+
+    pub fn save(&mut self) {
+        if self.writable
+            && let Err(e) = write(&config_dir().join("settings.json"), &self.settings) {
+                self.problems.push(e.to_string());
+            }
+    }
+
+    /// The configured theme; `system_dark` decides what "auto" means.
+    pub fn theme(&mut self, system_dark: bool) -> Theme {
+        let name = match self.settings.theme.as_str() {
+            "auto" if system_dark => "dark",
+            "auto" => "light",
+            other => other,
+        }
+        .to_string();
+        let path = config_dir().join("themes").join(format!("{name}.json"));
+        match read::<Theme>(&path) {
+            Ok(Some(t)) => return t,
+            Ok(None) => self.problems.push(format!("{}: theme not found", path.display())),
+            Err(e) => self.problems.push(e),
+        }
+        let fallback = if name == "dark" { DARK } else { LIGHT };
+        serde_json::from_str(fallback).expect("built-in theme")
+    }
+}
+
+const RECENT_MAX: usize = 10;
+
+/// Recently opened documents, newest first. Kept in its own file and read
+/// each time, so that several windows do not overwrite each other's entries.
+pub fn recent() -> Vec<PathBuf> {
+    read(&state_dir().join("recent.json")).ok().flatten().unwrap_or_default()
+}
+
+pub fn add_recent(path: &Path) -> std::io::Result<()> {
+    let mut list = recent();
+    list.retain(|p| p != path);
+    list.insert(0, path.to_path_buf());
+    list.truncate(RECENT_MAX);
+    write(&state_dir().join("recent.json"), &list)
+}
+
+pub fn clear_recent() -> std::io::Result<()> {
+    write(&state_dir().join("recent.json"), &Vec::<PathBuf>::new())
+}
+
+pub fn load_state() -> State {
+    read(&state_dir().join("state.json")).ok().flatten().unwrap_or_default()
+}
+
+pub fn save_state(state: &State) -> std::io::Result<()> {
+    write(&state_dir().join("state.json"), state)
+}

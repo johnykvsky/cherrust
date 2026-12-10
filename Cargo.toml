@@ -1,0 +1,24 @@
+[package]
+name = "cherrust"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"
+description = "Fast plain text hierarchical notes for Linux"
+readme = "README.md"
+license = "MIT"
+
+[dependencies]
+gtk4 = { version = "0.11.5", features = ["v4_12"] }
+regex = "1.13.2"
+rusqlite = "0.43.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sourceview5 = "0.11.3"
+
+[lints.clippy]
+type_complexity = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

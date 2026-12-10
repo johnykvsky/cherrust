@@ -1,0 +1,16 @@
+{
+  "dark": false,
+  "window_bg": "#f4f4f4",
+  "window_fg": "#202020",
+  "tree_bg": "#fafafa",
+  "tree_fg": "#202020",
+  "editor_bg": "#ffffff",
+  "editor_fg": "#1c1c1c",
+  "selection_bg": "#3574c4",
+  "selection_fg": "#ffffff",
+  "cursor": "#000000",
+  "current_line_bg": "#f0f4fa",
+  "line_numbers_bg": "#f4f4f4",
+  "line_numbers_fg": "#8a8a8a",
+  "search_match_bg": "#ffe58a"
+}
