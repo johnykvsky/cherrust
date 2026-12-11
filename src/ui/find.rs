@@ -2,12 +2,16 @@
 
 use super::{App, dialogs, gtk};
 use cherrust::core::search::{self, Options};
-use gtk::{gdk, glib};
-use sourceview5::prelude::*;
+use gtk::{gdk, glib, prelude::*};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 const MAX_HITS: usize = 500;
+/// Matches marked in the shown note, at most.
+const MAX_MARKS: usize = 10_000;
+const MARK_TAG: &str = "find-match";
+const BAD_REGEX: &str = "Bad regular expression";
 
 pub struct Find {
     pub root: gtk::Box,
@@ -24,9 +28,34 @@ pub struct Find {
     results_scroll: gtk::ScrolledWindow,
     selection: gtk::SingleSelection,
     hits: RefCell<Vec<search::Hit>>,
-    /// What to highlight in the editor, and the highlighter of the shown note.
-    marked: sourceview5::SearchSettings,
-    marker: RefCell<Option<sourceview5::SearchContext>>,
+    /// The buffer whose matches are marked. Marks come from the same regex
+    /// engine as the search itself, so they always agree with it.
+    marked: RefCell<Option<gtk::TextBuffer>>,
+    /// Background of the marks.
+    color: RefCell<String>,
+    /// Pending refresh of the marks after the text changed.
+    pending: RefCell<Option<glib::SourceId>>,
+}
+
+/// For byte ranges of `text`: (byte start, char start, char end), computed
+/// in one pass. Text buffers count in characters.
+fn char_spans(text: &str, found: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let (mut byte, mut chars) = (0, 0);
+    found
+        .iter()
+        .map(|&(s, e)| {
+            chars += text[byte..s].chars().count();
+            byte = s;
+            (s, chars, chars + text[s..e].chars().count())
+        })
+        .collect()
+}
+
+fn unmark(buffer: &gtk::TextBuffer) {
+    if let Some(tag) = buffer.tag_table().lookup(MARK_TAG) {
+        let (a, b) = buffer.bounds();
+        buffer.remove_tag(&tag, &a, &b);
+    }
 }
 
 fn row(widgets: &[&gtk::Widget]) -> gtk::Box {
@@ -70,7 +99,7 @@ impl Find {
         Find {
             root, entry, replace_entry, replace_row, case, word, regex, message, buttons,
             results, results_view, results_scroll, selection, hits: Default::default(),
-            marked: sourceview5::SearchSettings::new(), marker: Default::default(),
+            marked: Default::default(), color: RefCell::new("#808080".into()), pending: Default::default(),
         }
     }
 
@@ -102,24 +131,55 @@ impl Find {
         app.editor.view.grab_focus();
     }
 
+    /// Sets the background of marked matches.
+    pub fn set_color(&self, app: &App, color: &str) {
+        self.color.replace(color.into());
+        self.highlight(app);
+    }
+
     /// Marks every match in the shown note while the find bar is open.
     fn highlight(&self, app: &App) {
-        let query = self.entry.text();
-        let wanted = self.root.is_visible() && !query.is_empty();
-        let buffer = app.editor.buffer().filter(|_| wanted);
-        let options = self.options();
-        self.marked.set_search_text(wanted.then_some(query.as_str()));
-        self.marked.set_case_sensitive(options.case_sensitive);
-        self.marked.set_at_word_boundaries(options.whole_word);
-        self.marked.set_regex_enabled(options.regex);
-
-        let mut marker = self.marker.borrow_mut();
-        if marker.as_ref().map(|m| m.buffer()) != buffer {
-            if let Some(old) = marker.take() {
-                old.set_highlight(false);
-            }
-            *marker = buffer.map(|b| sourceview5::SearchContext::new(&b, Some(&self.marked)));
+        if let Some(source) = self.pending.take() {
+            source.remove();
         }
+        if let Some(old) = self.marked.take() {
+            unmark(&old);
+        }
+        if self.message.text() == BAD_REGEX {
+            self.message.set_text("");
+        }
+        if !self.root.is_visible() {
+            return;
+        }
+        let Some((text, found, _)) = self.matches(app) else { return };
+        let buffer = app.editor.view.buffer();
+        let table = buffer.tag_table();
+        let tag = table.lookup(MARK_TAG).unwrap_or_else(|| {
+            let tag = gtk::TextTag::new(Some(MARK_TAG));
+            table.add(&tag);
+            tag
+        });
+        tag.set_background(Some(&self.color.borrow()));
+        for (_, a, b) in char_spans(&text, &found).into_iter().take(MAX_MARKS) {
+            buffer.apply_tag(&tag, &buffer.iter_at_offset(a as i32), &buffer.iter_at_offset(b as i32));
+        }
+        self.marked.replace(Some(buffer));
+    }
+
+    /// Refreshes the marks shortly after the text changed.
+    pub fn text_changed(&self, app: &Rc<App>) {
+        if !self.root.is_visible() || self.pending.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(app);
+        let source = glib::timeout_add_local_once(Duration::from_millis(200), move || {
+            if let Some(app) = weak.upgrade() {
+                // This source is finished: forget it before `highlight` removes pending ones.
+                app.find.pending.take();
+                app.find.highlight(&app);
+            }
+        });
+        self.pending.replace(Some(source));
     }
 
     pub fn clear_results(&self) {
@@ -145,7 +205,7 @@ impl Find {
         match search::build(&query, self.options()) {
             Ok(re) => Some(re),
             Err(_) => {
-                self.message.set_text("Bad regular expression");
+                self.message.set_text(BAD_REGEX);
                 None
             }
         }
@@ -211,16 +271,7 @@ impl Find {
         let Some((text, found, re)) = self.matches(app) else { return };
         let buffer = app.editor.view.buffer();
         let selected = buffer.selection_bounds().map(|(a, b)| (a.offset() as usize, b.offset() as usize));
-        // Character offsets of each match, computed in one pass.
-        let (mut byte, mut chars) = (0, 0);
-        let spans: Vec<(usize, usize, usize)> = found
-            .iter()
-            .map(|&(s, e)| {
-                chars += text[byte..s].chars().count();
-                byte = s;
-                (s, chars, chars + text[s..e].chars().count())
-            })
-            .collect();
+        let spans = char_spans(&text, &found);
         let targets: Vec<_> = spans
             .iter()
             .filter(|&&(_, a, b)| all || selected == Some((a, b)))

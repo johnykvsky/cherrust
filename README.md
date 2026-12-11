@@ -70,6 +70,8 @@ make                        # list all targets
 ## Using it
 - Save with the Save button or Ctrl+S. With `"autosave": true` (off by default) changes are also
   written about a second after you pause.
+- If the file cannot be saved (it was moved or deleted, is read only, or another program changed
+  it), you are offered Save As, and when closing also Discard. The status bar shows the reason.
 - Rename a note with F2 or right click → Rename / Properties.
 - Find in all notes: Ctrl+Shift+F.
 - Take back a move with Ctrl+Z while the tree has focus, or Tree → Undo Move.

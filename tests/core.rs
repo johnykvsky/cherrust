@@ -311,3 +311,70 @@ fn damaged_parents_do_not_hang_or_hide_notes() {
     assert_eq!(d.parent(own), ROOT);
     assert_eq!(d.parent(orphan), ROOT);
 }
+
+#[test]
+fn a_moved_file_can_still_be_saved_elsewhere() {
+    let path = tmp("gone.crb");
+    let mut d = Doc::create(&path).unwrap();
+    let a = d.add_child(ROOT, "a", Kind::Text);
+    let b = d.add_child(a, "b", Kind::Markdown);
+    let c = d.add_child(ROOT, "c", Kind::Text);
+    d.set_body(a, "read".into());
+    d.set_body(b, "never read".into());
+    d.delete(c);
+    d.save(0, false).unwrap();
+
+    let mut d = Doc::open(&path).unwrap();
+    assert!(d.path().is_absolute());
+    assert_eq!(d.body(a).unwrap(), "read");
+    fs::rename(&path, tmp("gone-elsewhere.crb")).unwrap();
+    d.set_body(a, "edited".into());
+    assert!(matches!(d.save(3, false), Err(Error::Missing)));
+    assert!(matches!(d.save(3, true), Err(Error::Missing)), "forcing does not help");
+
+    let target = tmp("rescued.crb");
+    assert_eq!(d.save_as(&target).unwrap(), 2, "b and the trashed c were never read");
+    assert_eq!(d.path(), target);
+    assert!(!d.is_dirty());
+
+    let mut d = Doc::open(&target).unwrap();
+    assert_eq!(d.walk(), [a, b]);
+    assert_eq!(d.body(a).unwrap(), "edited");
+    assert_eq!(d.body(b).unwrap(), "");
+    assert_eq!(d.trash().len(), 1, "the trash is kept");
+}
+
+#[test]
+fn a_deleted_file_can_be_saved_again_under_its_name() {
+    let path = tmp("deleted.crb");
+    let mut d = Doc::create(&path).unwrap();
+    let a = d.add_child(ROOT, "a", Kind::Text);
+    d.save(0, false).unwrap();
+    fs::remove_file(&path).unwrap();
+    d.set_body(a, "kept".into());
+    assert_eq!(d.save_as(&path).unwrap(), 0);
+    assert_eq!(Doc::open(&path).unwrap().body(a).unwrap(), "kept");
+}
+
+#[test]
+fn read_only_files_are_reported_and_can_be_saved_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = tmp("readonly.crb");
+    let mut d = Doc::create(&path).unwrap();
+    let a = d.add_child(ROOT, "a", Kind::Text);
+    d.save(0, false).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        return; // Running as root: nothing is read only.
+    }
+
+    let mut d = Doc::open(&path).unwrap();
+    assert!(d.is_read_only());
+    d.set_body(a, "mine".into());
+    assert!(matches!(d.save(0, false), Err(Error::ReadOnly)));
+
+    let copy = tmp("readonly-copy.crb");
+    d.save_as(&copy).unwrap();
+    assert!(!d.is_read_only());
+    assert_eq!(Doc::open(&copy).unwrap().body(a).unwrap(), "mine");
+}

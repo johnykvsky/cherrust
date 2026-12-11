@@ -146,6 +146,7 @@ impl Editor {
             unsynced.borrow_mut().extend(node);
             if let Some(app) = app.borrow().upgrade() {
                 app.changed();
+                app.find.text_changed(&app);
             }
         });
         let app = self.app.clone();

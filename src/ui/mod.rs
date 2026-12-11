@@ -5,6 +5,7 @@ mod editor;
 mod find;
 mod menu;
 mod recovery;
+mod save;
 mod theme;
 mod toolbar;
 mod tree;
@@ -18,7 +19,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 pub const APP_ID: &str = "io.github.cherrust";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -254,6 +255,7 @@ impl App {
         let s = &config.settings;
         theme::apply(&self.css, &theme, s);
         self.editor.apply(s, &theme);
+        self.find.set_color(self, theme::color(&theme.search_match_bg));
         if self.tree.set_icons(&s.tree_icons) {
             self.tree.refresh(self, self.editor.node());
         }
@@ -317,45 +319,6 @@ impl App {
         }
     }
 
-    // ----- autosave -----
-
-    fn cancel_autosave(&self) {
-        if let Some((source, _)) = self.pending.take() {
-            source.remove();
-        }
-    }
-
-    /// Notes that the document changed. With autosave on, it is saved once
-    /// the changes pause, or after ten seconds of nonstop changes.
-    pub fn changed(self: &Rc<Self>) {
-        let (on, delay) = {
-            // Settings are being changed right now: nothing to schedule.
-            let Ok(config) = self.config.try_borrow() else { return };
-            (config.settings.autosave, config.settings.autosave_delay_seconds.max(1))
-        };
-        if !on {
-            self.schedule_recovery();
-            return;
-        }
-        let since = match self.pending.take() {
-            Some((source, since)) if since.elapsed() < Duration::from_secs(10) => {
-                source.remove();
-                since
-            }
-            Some(old) => {
-                self.pending.replace(Some(old));
-                return;
-            }
-            None => Instant::now(),
-        };
-        let app = self.clone();
-        let source = glib::timeout_add_local_once(Duration::from_secs(delay.into()), move || {
-            app.pending.take();
-            app.autosave_now();
-        });
-        self.pending.replace(Some((source, since)));
-    }
-
     fn report_problems(&self) {
         let problems = std::mem::take(&mut self.config.borrow_mut().problems);
         if !problems.is_empty() {
@@ -376,6 +339,17 @@ impl App {
     }
 
     // ----- documents -----
+
+    /// Runs `f` on the open document, if any.
+    pub fn with_doc<R>(&self, f: impl FnOnce(&Doc) -> R) -> Option<R> {
+        self.doc.borrow().as_ref().map(f)
+    }
+
+    /// Runs `f` on the open document, if any, for a change. `f` must not
+    /// call back into the app: the document stays borrowed meanwhile.
+    pub fn with_doc_mut<R>(&self, f: impl FnOnce(&mut Doc) -> R) -> Option<R> {
+        self.doc.borrow_mut().as_mut().map(f)
+    }
 
     pub fn error(&self, title: &str, e: impl std::fmt::Display) {
         dialogs::message(&self.window, title, &e.to_string());
@@ -460,7 +434,7 @@ impl App {
     }
 
     fn reload(self: &Rc<Self>) {
-        let Some(path) = self.doc.borrow().as_ref().map(|d| d.path().to_path_buf()) else { return };
+        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else { return };
         // On failure keep what we have; the next check tries again.
         let Ok(doc) = Doc::open(&path) else { return };
         let node = self.editor.node();
@@ -486,20 +460,20 @@ impl App {
     }
 
     fn export(self: &Rc<Self>, what: &str) {
-        if self.doc.borrow().is_none() {
+        if self.with_doc(|_| ()).is_none() {
             return;
         }
         self.sync();
         let app = self.clone();
         if what == "export-node" {
             let Some(node) = self.editor.node() else { return };
-            let name = self.doc.borrow().as_ref().and_then(|d| {
+            let name = self.with_doc(|d| {
                 let p = d.get(node)?;
                 Some(format!("{}.{}", export::file_stem(&p.name), export::extension(p.kind)))
             });
-            let Some(name) = name else { return };
+            let Some(name) = name.flatten() else { return };
             dialogs::save_any(&self.window, &name, move |path| {
-                let result = app.doc.borrow_mut().as_mut().map(|d| export::node(d, node, &path));
+                let result = app.with_doc_mut(|d| export::node(d, node, &path));
                 if let Some(Err(e)) = result {
                     app.error("Export failed", e);
                 }
@@ -509,7 +483,7 @@ impl App {
         let root = if what == "export-all" { Some(ROOT) } else { self.editor.node() };
         let Some(root) = root else { return };
         dialogs::pick_folder(&self.window, "Export into folder", move |folder| {
-            let result = app.doc.borrow_mut().as_mut().map(|d| export::tree(d, root, &folder));
+            let result = app.with_doc_mut(|d| export::tree(d, root, &folder));
             match result {
                 Some(Ok((target, count))) => {
                     dialogs::message(&app.window, "Exported", &format!("{count} files in {}", target.display()))
@@ -524,7 +498,7 @@ impl App {
         self.cancel_autosave();
         self.cancel_recovery();
         self.remember_document();
-        let path = std::path::absolute(doc.path()).unwrap_or_else(|_| doc.path().to_path_buf());
+        let path = doc.path().to_path_buf();
         let (expanded, selected) = {
             let mut state = self.state.borrow_mut();
             state.last_document = Some(path.clone());
@@ -548,7 +522,7 @@ impl App {
     fn remember_document(&self) {
         let doc = self.doc.borrow();
         let Some(doc) = doc.as_ref() else { return };
-        let path = std::path::absolute(doc.path()).unwrap_or_else(|_| doc.path().to_path_buf());
+        let path = doc.path();
         let expanded = self.tree.expanded().into_iter().filter(|&id| doc.exists(id)).collect();
         let selected = self.editor.node().unwrap_or(ROOT);
         self.state.borrow_mut().documents.insert(path.display().to_string(), DocState { expanded, selected });
@@ -556,129 +530,11 @@ impl App {
 
     /// Copies edited text from the editor into the document.
     pub fn sync(&self) {
-        if let Some(doc) = self.doc.borrow_mut().as_mut() {
-            self.editor.sync(doc);
-        }
+        self.with_doc_mut(|doc| self.editor.sync(doc));
     }
 
     pub fn is_dirty(&self) -> bool {
         self.editor.is_modified() || self.doc.borrow().as_ref().is_some_and(Doc::is_dirty)
-    }
-
-    /// Saves, then runs `then`. Asks first if the file changed on disk.
-    fn save_then(self: &Rc<Self>, force: bool, then: impl Fn(&Rc<App>) + 'static) {
-        self.save_boxed(force, Rc::new(then));
-    }
-
-    fn save_boxed(self: &Rc<Self>, force: bool, then: Rc<dyn Fn(&Rc<App>)>) {
-        self.sync();
-        let backups = self.config.borrow().settings.backups;
-        let result = match self.doc.borrow_mut().as_mut() {
-            Some(doc) => doc.save(backups, force),
-            None => Ok(()),
-        };
-        match result {
-            Ok(()) => {
-                self.editor.set_saved();
-                if force {
-                    // Show what the other program added.
-                    self.reload();
-                }
-                self.update_title();
-                then(self);
-            }
-            Err(Error::ChangedOnDisk) => {
-                let app = self.clone();
-                dialogs::ask(
-                    &self.window,
-                    "The file was changed by another program",
-                    "Saving overwrites the nodes you changed and the tree order.",
-                    &["Cancel", "Overwrite"],
-                    move |answer| {
-                        if answer == 1 {
-                            app.save_boxed(true, then.clone());
-                        }
-                    },
-                );
-            }
-            Err(e) => self.error("Cannot save", e),
-        }
-    }
-
-    fn autosave_now(self: &Rc<Self>) {
-        // An outside change needs a decision, so leave that to a manual save.
-        // The status bar says so meanwhile.
-        let blocked = self.doc.borrow().as_ref().is_none_or(Doc::changed_on_disk);
-        if !blocked && self.is_dirty() {
-            self.sync();
-            let backups = self.config.borrow().settings.backups;
-            let result = self.doc.borrow_mut().as_mut().map_or(Ok(()), |d| d.save(backups, false));
-            match result {
-                Ok(()) => {
-                    self.editor.set_saved();
-                    self.autosave_failed.set(false);
-                }
-                Err(e) => {
-                    if !self.autosave_failed.replace(true) {
-                        self.error("Autosave failed", e);
-                    }
-                }
-            }
-        }
-        self.update_title();
-    }
-
-    /// Runs `then` once unsaved changes are saved or given up.
-    fn leave_document(self: &Rc<Self>, then: impl Fn(&Rc<App>) + 'static) {
-        if !self.is_dirty() {
-            // Edits that were undone may have left a recovery file.
-            self.discard_recovery();
-            then(self);
-        } else if self.config.borrow().settings.autosave {
-            self.save_then(false, then);
-        } else {
-            let app = self.clone();
-            let then = Rc::new(then);
-            dialogs::ask(
-                &self.window,
-                "Save changes?",
-                "The document has unsaved changes.",
-                &["Cancel", "Discard", "Save"],
-                move |answer| {
-                    let then = then.clone();
-                    match answer {
-                        1 => {
-                            app.discard_recovery();
-                            then(&app);
-                        }
-                        2 => app.save_then(false, move |a| then(a)),
-                        _ => {}
-                    }
-                },
-            );
-        }
-    }
-
-    fn quit(self: &Rc<Self>) {
-        self.leave_document(|app| {
-            app.remember_document();
-            {
-                let mut state = app.state.borrow_mut();
-                state.maximized = app.window.is_maximized();
-                if !state.maximized {
-                    (state.width, state.height) = app.window.default_size();
-                }
-                state.tree_visible = app.tree.scroll.is_visible();
-                if state.tree_visible {
-                    state.pane = app.paned.position();
-                }
-                if let Err(e) = config::save_state(&state) {
-                    eprintln!("cannot save window state: {e}");
-                }
-            }
-            app.closing.set(true);
-            app.window.close();
-        });
     }
 
     // ----- display -----
@@ -688,7 +544,7 @@ impl App {
         let mark = if self.editor.is_modified() || doc.as_ref().is_some_and(Doc::is_dirty) { "*" } else { "" };
         match doc.as_ref() {
             Some(d) => {
-                let path = std::path::absolute(d.path()).unwrap_or_else(|_| d.path().to_path_buf());
+                let path = d.path();
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let folder = path.parent().map(short_path).unwrap_or_default();
                 self.window.set_title(Some(&format!("{mark}{name} ({folder}) — cherrust {VERSION}")));
@@ -713,9 +569,8 @@ impl App {
         let Some(c) = doc.as_ref().and_then(|d| d.get(node)) else { return };
         let (line, column) = self.editor.position();
         let ro = if c.read_only { "  read only" } else { "" };
-        let outside = self.watcher.borrow().is_some() && doc.as_ref().is_some_and(Doc::changed_on_disk);
-        let saved = if outside {
-            "file changed on disk"
+        let saved = if let Some(problem) = self.save_problem() {
+            problem
         } else if self.window.title().is_some_and(|t| t.starts_with('*')) {
             "modified"
         } else {
@@ -769,13 +624,11 @@ impl App {
     }
 
     fn add_node(self: &Rc<Self>, child: bool) {
-        if self.doc.borrow().is_none() {
+        if self.with_doc(|_| ()).is_none() {
             return;
         }
         let selected = self.editor.node();
-        let kind = selected
-            .and_then(|n| self.doc.borrow().as_ref().and_then(|d| d.get(n).map(|p| p.kind)))
-            .unwrap_or(Kind::Text);
+        let kind = selected.and_then(|n| self.with_doc(|d| d.get(n).map(|p| p.kind)).flatten()).unwrap_or(Kind::Text);
         let app = self.clone();
         let blank = Props { kind, ..Default::default() };
         dialogs::properties(&self.window, "New node", &blank, move |p| {
@@ -794,7 +647,7 @@ impl App {
 
     fn edit_properties(self: &Rc<Self>) {
         let Some(node) = self.editor.node() else { return };
-        let Some(current) = self.doc.borrow().as_ref().and_then(|d| d.get(node).cloned()) else { return };
+        let Some(current) = self.with_doc(|d| d.get(node).cloned()).flatten() else { return };
         let app = self.clone();
         dialogs::properties(&self.window, "Node properties", &current, move |p| {
             app.edit_tree(|doc| {
@@ -840,26 +693,8 @@ impl App {
                 let app2 = app.clone();
                 dialogs::open_file(&app.window, move |path| app2.open(&path));
             }),
-            "save" => self.save_then(false, |_| {}),
-            "save-as" => {
-                let Some(path) = self.doc.borrow().as_ref().map(|d| d.path().to_path_buf()) else { return };
-                let app = self.clone();
-                let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                dialogs::save_file(&self.window, path.parent(), &file, move |target| {
-                    app.sync();
-                    let result = app.doc.borrow_mut().as_mut().map(|d| d.save_as(&target));
-                    match result {
-                        Some(Err(e)) => app.error("Cannot save", e),
-                        _ => {
-                            app.editor.set_saved();
-                            let target = std::path::absolute(&target).unwrap_or(target);
-                            app.note_recent(&target);
-                            app.state.borrow_mut().last_document = Some(target);
-                            app.update_title();
-                        }
-                    }
-                });
-            }
+            "save" => self.save_then(|_| {}),
+            "save-as" => self.save_as_then(false, Rc::new(|_| {})),
             "quit" => self.quit(),
             "export-node" | "export-subtree" | "export-all" => self.export(name),
             "clear-recent" => {

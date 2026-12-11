@@ -5,7 +5,7 @@ use gtk::{gio, prelude::*};
 use cherrust::core::config::{self, Settings, Theme};
 
 /// Theme values go into CSS and XML, so only plain colour syntax passes.
-fn color(value: &str) -> &str {
+pub(super) fn color(value: &str) -> &str {
     let ok = value.chars().all(|c| c.is_ascii_alphanumeric() || "#(),.% ".contains(c));
     if ok { value } else { "#808080" }
 }
@@ -68,7 +68,6 @@ pub fn scheme(t: &Theme) -> Option<sourceview5::StyleScheme> {
   <style name="current-line" background="{line}"/>
   <style name="current-line-number" background="{line}"/>
   <style name="line-numbers" foreground="{nfg}" background="{nbg}"/>
-  <style name="search-match" background="{found}"/>
 </style-scheme>
 "#,
         id = if t.dark { "dark" } else { "light" },
@@ -80,7 +79,6 @@ pub fn scheme(t: &Theme) -> Option<sourceview5::StyleScheme> {
         line = color(&t.current_line_bg),
         nfg = color(&t.line_numbers_fg),
         nbg = color(&t.line_numbers_bg),
-        found = color(&t.search_match_bg),
     );
     let dir = config::state_dir().join("schemes");
     let id = if t.dark { "dark" } else { "light" };

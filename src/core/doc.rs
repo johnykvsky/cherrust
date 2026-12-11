@@ -7,9 +7,10 @@
 mod recovery;
 pub use recovery::{Found, Recovery};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, MAIN_DB, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,10 @@ pub enum Error {
     Io(std::io::Error),
     /// The file was changed by someone else since we read it.
     ChangedOnDisk,
+    /// The file was moved or deleted since we read it.
+    Missing,
+    /// The file or its folder cannot be written.
+    ReadOnly,
     NotADocument,
     NewerVersion,
 }
@@ -55,6 +60,8 @@ impl std::fmt::Display for Error {
             Error::Db(e) => write!(f, "database error: {e}"),
             Error::Io(e) => write!(f, "{e}"),
             Error::ChangedOnDisk => write!(f, "the file was changed by another program"),
+            Error::Missing => write!(f, "the file was moved or deleted"),
+            Error::ReadOnly => write!(f, "the file is read only"),
             Error::NotADocument => write!(f, "not a cherrust document"),
             Error::NewerVersion => write!(f, "the document was made by a newer version of cherrust"),
         }
@@ -140,6 +147,8 @@ pub struct Doc {
     next_id: i64,
     stamp: Option<(SystemTime, u64)>,
     backed_up: bool,
+    /// The file could not be opened for writing when last tried.
+    read_only: bool,
 }
 
 fn now() -> i64 {
@@ -159,6 +168,24 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((m.modified().ok()?, m.len()))
 }
 
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Writes an empty document to `path`, replacing any file there.
+fn create_file(path: &Path) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let _ = fs::remove_file(&tmp);
+    let db = Connection::open(&tmp)?;
+    db.execute_batch(SCHEMA)?;
+    db.pragma_update(None, "application_id", APPLICATION_ID)?;
+    db.pragma_update(None, "user_version", VERSION)?;
+    drop(db);
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Opens for writing when allowed, so that SQLite can roll back a journal
 /// left by a crash.
 fn connect(path: &Path) -> Result<Connection> {
@@ -172,15 +199,7 @@ fn connect(path: &Path) -> Result<Connection> {
 impl Doc {
     /// Creates an empty document, replacing any file at `path`.
     pub fn create(path: &Path) -> Result<Doc> {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".new");
-        let _ = fs::remove_file(&tmp);
-        let db = Connection::open(&tmp)?;
-        db.execute_batch(SCHEMA)?;
-        db.pragma_update(None, "application_id", APPLICATION_ID)?;
-        db.pragma_update(None, "user_version", VERSION)?;
-        drop(db);
-        fs::rename(&tmp, path)?;
+        create_file(path)?;
         Doc::open(path)
     }
 
@@ -193,6 +212,7 @@ impl Doc {
         if pragma("user_version")? > VERSION {
             return Err(Error::NewerVersion);
         }
+        let read_only = db.is_readonly(MAIN_DB)?;
 
         let mut nodes = HashMap::new();
         let mut stmt = db.prepare(
@@ -225,7 +245,7 @@ impl Doc {
         drop(stmt);
         let next_id = nodes.keys().max().copied().unwrap_or(0) + 1;
         let mut doc = Doc {
-            path: path.to_path_buf(),
+            path: absolute(path),
             nodes,
             top: Vec::new(),
             trash: Vec::new(),
@@ -235,6 +255,7 @@ impl Doc {
             next_id,
             stamp: stamp(path),
             backed_up: false,
+            read_only,
         };
         doc.link();
         Ok(doc)
@@ -290,8 +311,14 @@ impl Doc {
         self.trash = deleted.into_iter().map(|(_, id)| id).collect();
     }
 
+    /// The absolute path of the file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// True when the file could not be written when it was opened or last saved.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -635,20 +662,28 @@ impl Doc {
     /// Writes pending changes. Before the first write after opening, up to
     /// `backups` older versions are kept as `name~`, `name~~` and so on.
     /// `force` overwrites changes made by others, after backing up their version.
+    /// A missing file is not recreated: use `save_as` for that.
     pub fn save(&mut self, backups: u32, force: bool) -> Result<()> {
         if !self.is_dirty() {
             self.remove_recovery();
             return Ok(());
         }
+        if self.disk_stamp().is_none() {
+            return Err(Error::Missing);
+        }
         let outside = self.changed_on_disk();
         if outside && !force {
             return Err(Error::ChangedOnDisk);
+        }
+        let mut db = connect(&self.path)?;
+        self.read_only = db.is_readonly(MAIN_DB)?;
+        if self.read_only {
+            return Err(Error::ReadOnly);
         }
         if outside || !self.backed_up {
             rotate_backups(&self.path, backups)?;
             self.backed_up = true;
         }
-        let mut db = connect(&self.path)?;
         let tx = db.transaction()?;
         // A new node may be written before its new parent.
         tx.pragma_update(None, "defer_foreign_keys", true)?;
@@ -698,23 +733,58 @@ impl Doc {
     }
 
     /// Writes the document, with pending changes, to a new file and switches to it.
-    pub fn save_as(&mut self, path: &Path) -> Result<()> {
+    /// This also works when the current file is gone: the new one is then
+    /// written from memory. Returns the number of notes whose text was never
+    /// read from the lost file, and which are therefore saved empty.
+    pub fn save_as(&mut self, path: &Path) -> Result<usize> {
+        let path = absolute(path);
+        let source = self.disk_stamp().is_some();
         // Copying a file onto itself would empty it, however the path is spelled.
-        let same = path == self.path
-            || matches!((fs::canonicalize(path), fs::canonicalize(&self.path)), (Ok(a), Ok(b)) if a == b);
-        let old_recovery = (!same && self.has_recovery).then(|| self.recovery_path());
-        if !same {
-            fs::copy(&self.path, path)?;
-            self.path = path.to_path_buf();
-            self.stamp = stamp(path);
-            self.backed_up = true;
-            self.has_recovery = false;
+        let same = source
+            && (path == self.path
+                || matches!((fs::canonicalize(&path), fs::canonicalize(&self.path)), (Ok(a), Ok(b)) if a == b));
+        if same {
+            self.save(0, false)?;
+            return Ok(0);
         }
+        let old_recovery = self.has_recovery.then(|| self.recovery_path());
+        let lost = if source {
+            fs::copy(&self.path, &path)?;
+            // The copy gets the permissions of a possibly read only original.
+            let mut permissions = fs::metadata(&path)?.permissions();
+            permissions.set_mode(permissions.mode() | 0o200);
+            fs::set_permissions(&path, permissions)?;
+            0
+        } else {
+            create_file(&path)?;
+            self.mark_all_unsaved()
+        };
+        self.path = path;
+        self.stamp = stamp(&self.path);
+        self.backed_up = true;
+        self.has_recovery = false;
         self.save(0, false)?;
         if let Some(old) = old_recovery {
             let _ = fs::remove_file(old);
         }
-        Ok(())
+        Ok(lost)
+    }
+
+    /// Marks every node for writing, to fill an empty file. Texts that were
+    /// never read become empty; returns how many.
+    fn mark_all_unsaved(&mut self) -> usize {
+        let mut lost = 0;
+        for n in self.nodes.values_mut() {
+            if n.body.is_none() {
+                n.body = Some(String::new());
+                lost += 1;
+            }
+            n.dirty = true;
+            n.dirty_body = true;
+        }
+        // Nothing to delete from a new file.
+        self.purged.clear();
+        lost
     }
 }
 
