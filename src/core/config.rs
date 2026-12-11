@@ -20,8 +20,7 @@ pub struct Settings {
     pub tree_font_size: u32,
     /// Pixels above and below each tree row.
     pub tree_row_spacing: u32,
-    /// "stars" (filled for nodes with subnodes), "type" or "none".
-    pub tree_icons: String,
+    pub tree_icons: TreeIcons,
     pub line_wrap: bool,
     pub line_numbers: bool,
     pub highlight_current_line: bool,
@@ -44,6 +43,19 @@ pub struct Settings {
     pub reopen_last_document: bool,
     /// Action name to key, for example "save": "<Control>s". "" unbinds.
     pub shortcuts: BTreeMap<String, String>,
+}
+
+/// The icon before each node name. An unknown value makes settings.json
+/// invalid, which is reported, rather than quietly meaning the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TreeIcons {
+    /// Filled for nodes with subnodes.
+    #[default]
+    Stars,
+    /// By node type.
+    Type,
+    None,
 }
 
 pub const SHORTCUTS: &[(&str, &str)] = &[
@@ -111,7 +123,7 @@ impl Default for Settings {
             tree_font: "Sans".into(),
             tree_font_size: 10,
             tree_row_spacing: 5,
-            tree_icons: "stars".into(),
+            tree_icons: TreeIcons::Stars,
             line_wrap: true,
             line_numbers: true,
             highlight_current_line: true,
@@ -126,7 +138,10 @@ impl Default for Settings {
             watch_file: false,
             backups: 3,
             reopen_last_document: true,
-            shortcuts: SHORTCUTS.iter().map(|&(a, k)| (a.to_string(), k.to_string())).collect(),
+            shortcuts: SHORTCUTS
+                .iter()
+                .map(|&(a, k)| (a.to_string(), k.to_string()))
+                .collect(),
         }
     }
 }
@@ -135,7 +150,10 @@ impl Settings {
     pub fn shortcut(&self, action: &str) -> &str {
         match self.shortcuts.get(action) {
             Some(key) => key,
-            None => SHORTCUTS.iter().find(|(a, _)| *a == action).map_or("", |(_, k)| k),
+            None => SHORTCUTS
+                .iter()
+                .find(|(a, _)| *a == action)
+                .map_or("", |(_, k)| k),
         }
     }
 }
@@ -214,7 +232,9 @@ pub fn state_dir() -> PathBuf {
 /// Reads a JSON file. `Ok(None)` when it does not exist.
 fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -240,13 +260,19 @@ impl Config {
     /// Loads settings, creating the default files on first start.
     pub fn load() -> Config {
         let dir = config_dir();
-        let mut config = Config { settings: Settings::default(), writable: true, problems: Vec::new() };
+        let mut config = Config {
+            settings: Settings::default(),
+            writable: true,
+            problems: Vec::new(),
+        };
         for (name, text) in [("light", LIGHT), ("dark", DARK)] {
             let path = dir.join("themes").join(format!("{name}.json"));
             if !path.exists()
-                && let Err(e) = fs::create_dir_all(dir.join("themes")).and_then(|_| fs::write(&path, text)) {
-                    config.problems.push(format!("{}: {e}", path.display()));
-                }
+                && let Err(e) =
+                    fs::create_dir_all(dir.join("themes")).and_then(|_| fs::write(&path, text))
+            {
+                config.problems.push(format!("{}: {e}", path.display()));
+            }
         }
         match read::<Settings>(&dir.join("settings.json")) {
             Ok(Some(s)) => config.settings = s,
@@ -261,9 +287,10 @@ impl Config {
 
     pub fn save(&mut self) {
         if self.writable
-            && let Err(e) = write(&config_dir().join("settings.json"), &self.settings) {
-                self.problems.push(e.to_string());
-            }
+            && let Err(e) = write(&config_dir().join("settings.json"), &self.settings)
+        {
+            self.problems.push(e.to_string());
+        }
     }
 
     /// The configured theme; `system_dark` decides what "auto" means.
@@ -277,7 +304,9 @@ impl Config {
         let path = config_dir().join("themes").join(format!("{name}.json"));
         match read::<Theme>(&path) {
             Ok(Some(t)) => return t,
-            Ok(None) => self.problems.push(format!("{}: theme not found", path.display())),
+            Ok(None) => self
+                .problems
+                .push(format!("{}: theme not found", path.display())),
             Err(e) => self.problems.push(e),
         }
         let fallback = if name == "dark" { DARK } else { LIGHT };
@@ -290,7 +319,10 @@ const RECENT_MAX: usize = 10;
 /// Recently opened documents, newest first. Kept in its own file and read
 /// each time, so that several windows do not overwrite each other's entries.
 pub fn recent() -> Vec<PathBuf> {
-    read(&state_dir().join("recent.json")).ok().flatten().unwrap_or_default()
+    read(&state_dir().join("recent.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 pub fn add_recent(path: &Path) -> std::io::Result<()> {
@@ -306,9 +338,29 @@ pub fn clear_recent() -> std::io::Result<()> {
 }
 
 pub fn load_state() -> State {
-    read(&state_dir().join("state.json")).ok().flatten().unwrap_or_default()
+    read(&state_dir().join("state.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 pub fn save_state(state: &State) -> std::io::Result<()> {
     write(&state_dir().join("state.json"), state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_icons_are_checked() {
+        let s: Settings = serde_json::from_str(r#"{"tree_icons": "type"}"#).unwrap();
+        assert_eq!(s.tree_icons, TreeIcons::Type);
+        assert!(serde_json::from_str::<Settings>(r#"{"tree_icons": "starz"}"#).is_err());
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(
+            json.contains(r#""tree_icons":"stars""#),
+            "the file format is unchanged"
+        );
+    }
 }

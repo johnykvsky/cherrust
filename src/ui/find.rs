@@ -68,27 +68,59 @@ fn row(widgets: &[&gtk::Widget]) -> gtk::Box {
 
 impl Find {
     pub fn new() -> Find {
-        let entry = gtk::Entry::builder().placeholder_text("Find").hexpand(true).build();
-        let replace_entry = gtk::Entry::builder().placeholder_text("Replace with").hexpand(true).build();
+        let entry = gtk::Entry::builder()
+            .placeholder_text("Find")
+            .hexpand(true)
+            .build();
+        let replace_entry = gtk::Entry::builder()
+            .placeholder_text("Replace with")
+            .hexpand(true)
+            .build();
         let case = gtk::CheckButton::with_label("Case");
         let word = gtk::CheckButton::with_label("Word");
         let regex = gtk::CheckButton::with_label("Regex");
         let message = gtk::Label::new(None);
         let button = |label: &str| gtk::Button::with_label(label);
-        let buttons = [button("Previous"), button("Next"), button("All nodes"), button("✕"), button("Replace"), button("Replace all")];
+        let buttons = [
+            button("Previous"),
+            button("Next"),
+            button("All nodes"),
+            button("✕"),
+            button("Replace"),
+            button("Replace all"),
+        ];
         let [prev, next, all, close, one, every] = &buttons;
         let find_row = row(&[
-            entry.upcast_ref(), case.upcast_ref(), word.upcast_ref(), regex.upcast_ref(),
-            prev.upcast_ref(), next.upcast_ref(), all.upcast_ref(), message.upcast_ref(), close.upcast_ref(),
+            entry.upcast_ref(),
+            case.upcast_ref(),
+            word.upcast_ref(),
+            regex.upcast_ref(),
+            prev.upcast_ref(),
+            next.upcast_ref(),
+            all.upcast_ref(),
+            message.upcast_ref(),
+            close.upcast_ref(),
         ]);
-        let replace_row = row(&[replace_entry.upcast_ref(), one.upcast_ref(), every.upcast_ref()]);
+        let replace_row = row(&[
+            replace_entry.upcast_ref(),
+            one.upcast_ref(),
+            every.upcast_ref(),
+        ]);
 
         let results = gtk::StringList::new(&[]);
-        let selection = gtk::SingleSelection::builder().model(&results).autoselect(false).can_unselect(true).build();
+        let selection = gtk::SingleSelection::builder()
+            .model(&results)
+            .autoselect(false)
+            .can_unselect(true)
+            .build();
         let factory = dialogs::line_factory(gtk::pango::EllipsizeMode::End);
         let results_view = gtk::ListView::new(Some(selection.clone()), Some(factory));
         results_view.set_single_click_activate(true);
-        let results_scroll = gtk::ScrolledWindow::builder().child(&results_view).height_request(180).visible(false).build();
+        let results_scroll = gtk::ScrolledWindow::builder()
+            .child(&results_view)
+            .height_request(180)
+            .visible(false)
+            .build();
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
         root.add_css_class("findbar");
@@ -97,9 +129,23 @@ impl Find {
         root.append(&results_scroll);
         root.set_visible(false);
         Find {
-            root, entry, replace_entry, replace_row, case, word, regex, message, buttons,
-            results, results_view, results_scroll, selection, hits: Default::default(),
-            marked: Default::default(), color: RefCell::new("#808080".into()), pending: Default::default(),
+            root,
+            entry,
+            replace_entry,
+            replace_row,
+            case,
+            word,
+            regex,
+            message,
+            buttons,
+            results,
+            results_view,
+            results_scroll,
+            selection,
+            hits: Default::default(),
+            marked: Default::default(),
+            color: RefCell::new("#808080".into()),
+            pending: Default::default(),
         }
     }
 
@@ -151,7 +197,9 @@ impl Find {
         if !self.root.is_visible() {
             return;
         }
-        let Some((text, found, _)) = self.matches(app) else { return };
+        let Some((text, found, _)) = self.matches(app) else {
+            return;
+        };
         let buffer = app.editor.view.buffer();
         let table = buffer.tag_table();
         let tag = table.lookup(MARK_TAG).unwrap_or_else(|| {
@@ -161,7 +209,11 @@ impl Find {
         });
         tag.set_background(Some(&self.color.borrow()));
         for (_, a, b) in char_spans(&text, &found).into_iter().take(MAX_MARKS) {
-            buffer.apply_tag(&tag, &buffer.iter_at_offset(a as i32), &buffer.iter_at_offset(b as i32));
+            buffer.apply_tag(
+                &tag,
+                &buffer.iter_at_offset(a as i32),
+                &buffer.iter_at_offset(b as i32),
+            );
         }
         self.marked.replace(Some(buffer));
     }
@@ -217,7 +269,11 @@ impl Find {
         let buffer = app.editor.view.buffer();
         let (a, b) = buffer.bounds();
         let text: String = buffer.text(&a, &b, true).into();
-        let found = re.find_iter(&text).filter(|m| !m.is_empty()).map(|m| (m.start(), m.end())).collect();
+        let found = re
+            .find_iter(&text)
+            .filter(|m| !m.is_empty())
+            .map(|m| (m.start(), m.end()))
+            .collect();
         Some((text, found, re))
     }
 
@@ -226,7 +282,9 @@ impl Find {
         if self.entry.text().is_empty() {
             return self.open(app, false);
         }
-        let Some((text, found, _)) = self.matches(app) else { return };
+        let Some((text, found, _)) = self.matches(app) else {
+            return;
+        };
         if found.is_empty() {
             self.message.set_text("Not found");
             return;
@@ -236,18 +294,26 @@ impl Find {
             let i = buffer.iter_at_mark(&buffer.get_insert());
             (i, i)
         });
-        let byte = |chars: i32| text.char_indices().nth(chars as usize).map_or(text.len(), |(i, _)| i);
+        let byte = |chars: i32| {
+            text.char_indices()
+                .nth(chars as usize)
+                .map_or(text.len(), |(i, _)| i)
+        };
         let index = if forward {
             let from = byte(b.offset());
             found.iter().position(|&(s, _)| s >= from).unwrap_or(0)
         } else {
             let to = byte(a.offset());
-            found.iter().rposition(|&(_, e)| e <= to).unwrap_or(found.len() - 1)
+            found
+                .iter()
+                .rposition(|&(_, e)| e <= to)
+                .unwrap_or(found.len() - 1)
         };
         let (s, e) = found[index];
         let start = text[..s].chars().count();
         app.editor.select(start, start + text[s..e].chars().count());
-        self.message.set_text(&format!("{} of {}", index + 1, found.len()));
+        self.message
+            .set_text(&format!("{} of {}", index + 1, found.len()));
     }
 
     /// The text that replaces the match starting at byte `at`.
@@ -268,9 +334,13 @@ impl Find {
             self.message.set_text("Read only");
             return;
         }
-        let Some((text, found, re)) = self.matches(app) else { return };
+        let Some((text, found, re)) = self.matches(app) else {
+            return;
+        };
         let buffer = app.editor.view.buffer();
-        let selected = buffer.selection_bounds().map(|(a, b)| (a.offset() as usize, b.offset() as usize));
+        let selected = buffer
+            .selection_bounds()
+            .map(|(a, b)| (a.offset() as usize, b.offset() as usize));
         let spans = char_spans(&text, &found);
         let targets: Vec<_> = spans
             .iter()
@@ -283,13 +353,17 @@ impl Find {
         // From the end, so that earlier offsets stay valid.
         for &&(at, a, b) in targets.iter().rev() {
             let with = self.replacement(&re, &text, at);
-            let (mut a, mut b) = (buffer.iter_at_offset(a as i32), buffer.iter_at_offset(b as i32));
+            let (mut a, mut b) = (
+                buffer.iter_at_offset(a as i32),
+                buffer.iter_at_offset(b as i32),
+            );
             buffer.delete(&mut a, &mut b);
             buffer.insert(&mut a, &with);
         }
         buffer.end_user_action();
         if all {
-            self.message.set_text(&format!("Replaced {}", targets.len()));
+            self.message
+                .set_text(&format!("Replaced {}", targets.len()));
         } else {
             self.step(app, true);
         }
@@ -308,14 +382,19 @@ impl Find {
             let lines: Vec<String> = hits
                 .iter()
                 .map(|h| {
-                    let line = if h.line == 0 { String::new() } else { format!(":{}", h.line) };
+                    let line = if h.line == 0 {
+                        String::new()
+                    } else {
+                        format!(":{}", h.line)
+                    };
                     format!("{}{line}   {}", doc.breadcrumb(h.node), h.snippet.trim())
                 })
                 .collect();
             (hits, lines)
         };
         let more = if hits.len() >= MAX_HITS { "+" } else { "" };
-        self.message.set_text(&format!("{}{more} found", hits.len()));
+        self.message
+            .set_text(&format!("{}{more} found", hits.len()));
         self.hits.replace(hits);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         self.results.splice(0, self.results.n_items(), &lines);
@@ -324,7 +403,14 @@ impl Find {
     }
 
     fn open_hit(&self, app: &Rc<App>, index: usize) {
-        let Some((node, line, start, end)) = self.hits.borrow().get(index).map(|h| (h.node, h.line, h.start, h.end)) else { return };
+        let Some((node, line, start, end)) = self
+            .hits
+            .borrow()
+            .get(index)
+            .map(|h| (h.node, h.line, h.start, h.end))
+        else {
+            return;
+        };
         if !app.doc.borrow().as_ref().is_some_and(|d| d.exists(node)) {
             return;
         }
@@ -365,14 +451,18 @@ pub fn connect(app: &Rc<App>) {
     }
     // Another note was opened.
     let a = app.clone();
-    app.editor.view.connect_buffer_notify(move |_| a.find.highlight(&a));
+    app.editor
+        .view
+        .connect_buffer_notify(move |_| a.find.highlight(&a));
 
     let a = app.clone();
     find.entry.connect_activate(move |_| a.find.step(&a, true));
     let a = app.clone();
-    find.replace_entry.connect_activate(move |_| a.find.replace(&a, false));
+    find.replace_entry
+        .connect_activate(move |_| a.find.replace(&a, false));
     let a = app.clone();
-    find.results_view.connect_activate(move |_, i| a.find.open_hit(&a, i as usize));
+    find.results_view
+        .connect_activate(move |_, i| a.find.open_hit(&a, i as usize));
 
     let keys = gtk::EventControllerKey::new();
     let a = app.clone();

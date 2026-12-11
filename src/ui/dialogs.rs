@@ -9,17 +9,35 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 pub fn message(parent: &gtk::ApplicationWindow, title: &str, detail: &str) {
-    gtk::AlertDialog::builder().message(title).detail(detail).modal(true).build().show(Some(parent));
+    gtk::AlertDialog::builder()
+        .message(title)
+        .detail(detail)
+        .modal(true)
+        .build()
+        .show(Some(parent));
 }
 
 /// Asks a question. The first button is the answer for Escape, the last one
 /// for Enter.
-pub fn ask(parent: &gtk::ApplicationWindow, title: &str, detail: &str, buttons: &[&str], then: impl FnOnce(i32) + 'static) {
+pub fn ask(
+    parent: &gtk::ApplicationWindow,
+    title: &str,
+    detail: &str,
+    buttons: &[&str],
+    then: impl FnOnce(i32) + 'static,
+) {
     choose(parent, title, detail, buttons, buttons.len() - 1, then);
 }
 
 /// Like `ask`, with `default` as the button for Enter.
-pub fn choose(parent: &gtk::ApplicationWindow, title: &str, detail: &str, buttons: &[&str], default: usize, then: impl FnOnce(i32) + 'static) {
+pub fn choose(
+    parent: &gtk::ApplicationWindow,
+    title: &str,
+    detail: &str,
+    buttons: &[&str],
+    default: usize,
+    then: impl FnOnce(i32) + 'static,
+) {
     let dialog = gtk::AlertDialog::builder()
         .message(title)
         .detail(detail)
@@ -28,19 +46,29 @@ pub fn choose(parent: &gtk::ApplicationWindow, title: &str, detail: &str, button
         .default_button(default as i32)
         .modal(true)
         .build();
-    dialog.choose(Some(parent), gio::Cancellable::NONE, move |answer| then(answer.unwrap_or(0)));
+    dialog.choose(Some(parent), gio::Cancellable::NONE, move |answer| {
+        then(answer.unwrap_or(0))
+    });
 }
 
 /// Rows of a list of strings, one line each, shortened where `ellipsize` says.
 pub fn line_factory(ellipsize: gtk::pango::EllipsizeMode) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
-        let label = gtk::Label::builder().xalign(0.0).ellipsize(ellipsize).build();
-        item.downcast_ref::<gtk::ListItem>().unwrap().set_child(Some(&label));
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(ellipsize)
+            .build();
+        item.downcast_ref::<gtk::ListItem>()
+            .unwrap()
+            .set_child(Some(&label));
     });
     factory.connect_bind(|_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        if let (Some(text), Some(label)) = (item.item().and_downcast::<gtk::StringObject>(), item.child().and_downcast::<gtk::Label>()) {
+        if let (Some(text), Some(label)) = (
+            item.item().and_downcast::<gtk::StringObject>(),
+            item.child().and_downcast::<gtk::Label>(),
+        ) {
             label.set_text(&text.string());
         }
     });
@@ -53,7 +81,10 @@ fn file_dialog() -> gtk::FileDialog {
     filter.add_suffix("crb");
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
-    gtk::FileDialog::builder().filters(&filters).modal(true).build()
+    gtk::FileDialog::builder()
+        .filters(&filters)
+        .modal(true)
+        .build()
 }
 
 pub fn open_file(parent: &gtk::ApplicationWindow, then: impl FnOnce(PathBuf) + 'static) {
@@ -64,7 +95,12 @@ pub fn open_file(parent: &gtk::ApplicationWindow, then: impl FnOnce(PathBuf) + '
     });
 }
 
-pub fn save_file(parent: &gtk::ApplicationWindow, folder: Option<&Path>, name: &str, then: impl FnOnce(PathBuf) + 'static) {
+pub fn save_file(
+    parent: &gtk::ApplicationWindow,
+    folder: Option<&Path>,
+    name: &str,
+    then: impl FnOnce(PathBuf) + 'static,
+) {
     let dialog = file_dialog();
     dialog.set_initial_name(Some(name));
     if let Some(folder) = folder {
@@ -72,19 +108,29 @@ pub fn save_file(parent: &gtk::ApplicationWindow, folder: Option<&Path>, name: &
     }
     let owner = parent.clone();
     dialog.save(Some(parent), gio::Cancellable::NONE, move |file| {
-        let Some(mut path) = file.ok().and_then(|f| f.path()) else { return };
+        let Some(mut path) = file.ok().and_then(|f| f.path()) else {
+            return;
+        };
         if path.extension().is_none() {
             path.set_extension("crb");
             // The file chooser only asked about the name without extension.
             if path.exists() {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let title = format!("Replace {name}?");
-                let detail = "A document with this name already exists. Replacing it erases its notes.";
-                choose(&owner, &title, detail, &["Cancel", "Replace"], 0, move |answer| {
-                    if answer == 1 {
-                        then(path);
-                    }
-                });
+                let detail =
+                    "A document with this name already exists. Replacing it erases its notes.";
+                choose(
+                    &owner,
+                    &title,
+                    detail,
+                    &["Cancel", "Replace"],
+                    0,
+                    move |answer| {
+                        if answer == 1 {
+                            then(path);
+                        }
+                    },
+                );
                 return;
             }
         }
@@ -92,7 +138,11 @@ pub fn save_file(parent: &gtk::ApplicationWindow, folder: Option<&Path>, name: &
     });
 }
 
-pub fn pick_folder(parent: &gtk::ApplicationWindow, title: &str, then: impl FnOnce(PathBuf) + 'static) {
+pub fn pick_folder(
+    parent: &gtk::ApplicationWindow,
+    title: &str,
+    then: impl FnOnce(PathBuf) + 'static,
+) {
     let dialog = gtk::FileDialog::builder().title(title).modal(true).build();
     dialog.select_folder(Some(parent), gio::Cancellable::NONE, move |file| {
         if let Some(path) = file.ok().and_then(|f| f.path()) {
@@ -102,7 +152,10 @@ pub fn pick_folder(parent: &gtk::ApplicationWindow, title: &str, then: impl FnOn
 }
 
 pub fn save_any(parent: &gtk::ApplicationWindow, name: &str, then: impl FnOnce(PathBuf) + 'static) {
-    let dialog = gtk::FileDialog::builder().modal(true).initial_name(name).build();
+    let dialog = gtk::FileDialog::builder()
+        .modal(true)
+        .initial_name(name)
+        .build();
     dialog.save(Some(parent), gio::Cancellable::NONE, move |file| {
         if let Some(path) = file.ok().and_then(|f| f.path()) {
             then(path);
@@ -131,23 +184,63 @@ fn window(parent: &gtk::ApplicationWindow, title: &str, width: i32, height: i32)
     w
 }
 
-pub fn properties(parent: &gtk::ApplicationWindow, title: &str, current: &Props, then: impl Fn(Props) + 'static) {
+pub fn properties(
+    parent: &gtk::ApplicationWindow,
+    title: &str,
+    current: &Props,
+    then: impl Fn(Props) + 'static,
+) {
     let w = window(parent, title, 360, -1);
-    let name_entry = gtk::Entry::builder().text(&current.name).activates_default(true).hexpand(true).build();
+    let name_entry = gtk::Entry::builder()
+        .text(&current.name)
+        .activates_default(true)
+        .hexpand(true)
+        .build();
     let types: Vec<&str> = Kind::ALL.iter().map(|k| k.as_str()).collect();
     let type_list = gtk::DropDown::from_strings(&types);
-    type_list.set_selected(Kind::ALL.iter().position(|&k| k == current.kind).unwrap_or(0) as u32);
-    let tags_entry = gtk::Entry::builder().text(&current.tags).activates_default(true).build();
+    type_list.set_selected(
+        Kind::ALL
+            .iter()
+            .position(|&k| k == current.kind)
+            .unwrap_or(0) as u32,
+    );
+    let tags_entry = gtk::Entry::builder()
+        .text(&current.tags)
+        .activates_default(true)
+        .build();
     let ro = gtk::CheckButton::with_label("Read only");
     ro.set_active(current.read_only);
 
-    let grid = gtk::Grid::builder().row_spacing(8).column_spacing(8).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
-    for (i, (label, field)) in [("Name", name_entry.upcast_ref::<gtk::Widget>()), ("Type", type_list.upcast_ref()), ("Tags", tags_entry.upcast_ref())].into_iter().enumerate() {
-        grid.attach(&gtk::Label::builder().label(label).xalign(0.0).build(), 0, i as i32, 1, 1);
+    let grid = gtk::Grid::builder()
+        .row_spacing(8)
+        .column_spacing(8)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    for (i, (label, field)) in [
+        ("Name", name_entry.upcast_ref::<gtk::Widget>()),
+        ("Type", type_list.upcast_ref()),
+        ("Tags", tags_entry.upcast_ref()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        grid.attach(
+            &gtk::Label::builder().label(label).xalign(0.0).build(),
+            0,
+            i as i32,
+            1,
+            1,
+        );
         grid.attach(field, 1, i as i32, 1, 1);
     }
     grid.attach(&ro, 1, 3, 1, 1);
-    let ok = gtk::Button::builder().label("OK").halign(gtk::Align::End).build();
+    let ok = gtk::Button::builder()
+        .label("OK")
+        .halign(gtk::Align::End)
+        .build();
     grid.attach(&ok, 1, 4, 1, 1);
     w.set_child(Some(&grid));
     w.set_default_widget(Some(&ok));
@@ -159,8 +252,16 @@ pub fn properties(parent: &gtk::ApplicationWindow, title: &str, current: &Props,
             name_entry.grab_focus();
             return;
         }
-        let kind = Kind::ALL.get(type_list.selected() as usize).copied().unwrap_or_default();
-        let result = Props { name, kind, tags: tags_entry.text().into(), read_only: ro.is_active() };
+        let kind = Kind::ALL
+            .get(type_list.selected() as usize)
+            .copied()
+            .unwrap_or_default();
+        let result = Props {
+            name,
+            kind,
+            tags: tags_entry.text().into(),
+            read_only: ro.is_active(),
+        };
         if let Some(w) = weak.upgrade() {
             w.close();
         }
@@ -194,17 +295,30 @@ pub fn trash(app: &Rc<App>) {
     let empty = gtk::Button::with_label("Empty trash…");
     restore.set_sensitive(!entries.is_empty());
     empty.set_sensitive(!entries.is_empty());
-    let buttons = gtk::Box::builder().spacing(6).halign(gtk::Align::End).margin_top(6).margin_bottom(6).margin_end(6).build();
+    let buttons = gtk::Box::builder()
+        .spacing(6)
+        .halign(gtk::Align::End)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_end(6)
+        .build();
     buttons.append(&empty);
     buttons.append(&restore);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());
+    root.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&list)
+            .vexpand(true)
+            .build(),
+    );
     root.append(&buttons);
     w.set_child(Some(&root));
 
     let (a, weak) = (app.clone(), w.downgrade());
     restore.connect_clicked(move |_| {
-        let Some(&(id, _)) = entries.get(selection.selected() as usize) else { return };
+        let Some(&(id, _)) = entries.get(selection.selected() as usize) else {
+            return;
+        };
         if let Some(w) = weak.upgrade() {
             w.close();
         }
@@ -219,15 +333,21 @@ pub fn trash(app: &Rc<App>) {
             w.close();
         }
         let app = a.clone();
-        ask(&a.window, "Empty the trash?", "The deleted nodes cannot be brought back, except from a backup.", &["Cancel", "Empty"], move |answer| {
-            if answer == 1 {
-                let selected = app.editor.node();
-                app.edit_tree(|doc| {
-                    doc.empty_trash();
-                    Ok(selected)
-                });
-            }
-        });
+        ask(
+            &a.window,
+            "Empty the trash?",
+            "The deleted nodes cannot be brought back, except from a backup.",
+            &["Cancel", "Empty"],
+            move |answer| {
+                if answer == 1 {
+                    let selected = app.editor.node();
+                    app.edit_tree(|doc| {
+                        doc.empty_trash();
+                        Ok(selected)
+                    });
+                }
+            },
+        );
     });
     w.present();
 }
@@ -238,14 +358,21 @@ pub fn jump(app: &Rc<App>) {
         return;
     }
     let w = window(&app.window, "Jump to node", 500, 400);
-    let entry = gtk::SearchEntry::builder().placeholder_text("Node name or tag").build();
+    let entry = gtk::SearchEntry::builder()
+        .placeholder_text("Node name or tag")
+        .build();
     let names = gtk::StringList::new(&[]);
     let selection = gtk::SingleSelection::new(Some(names.clone()));
     let factory = line_factory(gtk::pango::EllipsizeMode::Middle);
     let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
     root.append(&entry);
-    root.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());
+    root.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&list)
+            .vexpand(true)
+            .build(),
+    );
     w.set_child(Some(&root));
 
     let ids: Rc<RefCell<Vec<i64>>> = Default::default();
@@ -267,7 +394,9 @@ pub fn jump(app: &Rc<App>) {
     let go = {
         let (app, ids, weak) = (app.clone(), ids.clone(), w.downgrade());
         move |index: u32| {
-            let Some(&id) = ids.borrow().get(index as usize) else { return };
+            let Some(&id) = ids.borrow().get(index as usize) else {
+                return;
+            };
             if let Some(w) = weak.upgrade() {
                 w.close();
             }
@@ -284,7 +413,9 @@ pub fn jump(app: &Rc<App>) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed(move |_, key, _, _| {
         // With no matches nothing is selected, and there is nowhere to go.
-        let Some(last) = selection.n_items().checked_sub(1) else { return glib::Propagation::Proceed };
+        let Some(last) = selection.n_items().checked_sub(1) else {
+            return glib::Propagation::Proceed;
+        };
         let current = selection.selected();
         let next = match key {
             gdk::Key::Down => current.saturating_add(1).min(last),

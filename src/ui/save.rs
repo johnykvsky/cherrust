@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// What runs once the changes are saved or given up.
 type Then = Rc<dyn Fn(&Rc<App>)>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Choice {
     Cancel,
     Discard,
@@ -20,12 +20,46 @@ enum Choice {
     Overwrite,
 }
 
+/// The title and text of the question after a failed save.
+fn explain(e: &Error) -> (String, String) {
+    match e {
+        Error::ChangedOnDisk => (
+            "The file was changed by another program".into(),
+            "Overwrite saves the notes you changed and your tree order over theirs; their other changes \
+             stay. Save As does the same into a new file and leaves this one as they wrote it."
+                .into(),
+        ),
+        Error::Missing => (
+            "The document file is gone".into(),
+            "It was moved or deleted. Save your notes to a new file.".into(),
+        ),
+        Error::ReadOnly => ("The document is read only".into(), "Save your changes to another file.".into()),
+        e => ("Cannot save".into(), format!("{e}\n\nYou can save to another file instead.")),
+    }
+}
+
+/// The answers to a failed save, Cancel first. There is always a way to keep
+/// the changes (Save As) and, when leaving, a way out (Discard).
+fn choices(e: &Error, leaving: bool) -> Vec<(&'static str, Choice)> {
+    let mut choices = vec![("Cancel", Choice::Cancel)];
+    if leaving {
+        choices.push(("Discard", Choice::Discard));
+    }
+    choices.push(("Save As…", Choice::SaveAs));
+    if matches!(e, Error::ChangedOnDisk) {
+        choices.push(("Overwrite", Choice::Overwrite));
+    }
+    choices
+}
+
 impl App {
     /// Copies the editor into the document and writes it.
     fn try_save(&self, force: bool) -> Result<(), Error> {
         self.sync();
         let backups = self.config.borrow().settings.backups;
-        let result = self.with_doc_mut(|d| d.save(backups, force)).unwrap_or(Ok(()));
+        let result = self
+            .with_doc_mut(|d| d.save(backups, force))
+            .unwrap_or(Ok(()));
         if result.is_ok() {
             self.editor.set_saved();
         }
@@ -55,30 +89,19 @@ impl App {
 
     fn save_failed(self: &Rc<Self>, e: Error, leaving: bool, then: Then) {
         self.update_title();
-        let (title, detail) = match &e {
-            Error::ChangedOnDisk => (
-                "The file was changed by another program".to_string(),
-                "Overwrite replaces the notes you changed and the tree order. Save As keeps both versions.".to_string(),
-            ),
-            Error::Missing => (
-                "The document file is gone".into(),
-                "It was moved or deleted. Save your notes to a new file.".into(),
-            ),
-            Error::ReadOnly => ("The document is read only".into(), "Save your changes to another file.".into()),
-            e => ("Cannot save".into(), format!("{e}\n\nYou can save to another file instead.")),
-        };
-        let mut choices = vec![("Cancel", Choice::Cancel)];
-        if leaving {
-            choices.push(("Discard", Choice::Discard));
-        }
-        choices.push(("Save As…", Choice::SaveAs));
-        if matches!(e, Error::ChangedOnDisk) {
-            choices.push(("Overwrite", Choice::Overwrite));
-        }
+        let (title, detail) = explain(&e);
+        let choices = choices(&e, leaving);
         let labels: Vec<&str> = choices.iter().map(|&(label, _)| label).collect();
         let app = self.clone();
-        dialogs::ask(&self.window, &title, &detail, &labels, move |answer| {
-            match choices.get(answer as usize).map_or(Choice::Cancel, |&(_, c)| c) {
+        dialogs::ask(
+            &self.window,
+            &title,
+            &detail,
+            &labels,
+            move |answer| match choices
+                .get(answer as usize)
+                .map_or(Choice::Cancel, |&(_, c)| c)
+            {
                 Choice::Cancel => {}
                 Choice::Discard => {
                     app.discard_recovery();
@@ -86,20 +109,28 @@ impl App {
                 }
                 Choice::SaveAs => app.save_as_then(leaving, then),
                 Choice::Overwrite => app.save_with(true, leaving, then),
-            }
-        });
+            },
+        );
     }
 
     /// Asks for a file, saves the document there and switches to it, then
     /// runs `then`. Works also when the current file is gone.
     pub(super) fn save_as_then(self: &Rc<Self>, leaving: bool, then: Then) {
-        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else { return };
-        let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else {
+            return;
+        };
+        let file = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let app = self.clone();
         dialogs::save_file(&self.window, path.parent(), &file, move |target| {
             app.sync();
-            let Some(result) = app.with_doc_mut(|d| d.save_as(&target).map(|lost| (lost, d.path().to_path_buf())))
-            else {
+            let Some(result) = app.with_doc_mut(|d| {
+                d.save_as(&target)
+                    .map(|lost| (lost, d.path().to_path_buf()))
+            }) else {
                 return;
             };
             match result {
@@ -116,7 +147,13 @@ impl App {
                          since the document was loaded could not be read. They are saved empty."
                     );
                     let app2 = app.clone();
-                    dialogs::ask(&app.window, "Some notes are empty", &detail, &["OK"], move |_| then(&app2));
+                    dialogs::ask(
+                        &app.window,
+                        "Some notes are empty",
+                        &detail,
+                        &["OK"],
+                        move |_| then(&app2),
+                    );
                 }
                 Err(e) => app.save_failed(e, leaving, then),
             }
@@ -186,8 +223,13 @@ impl App {
     pub fn changed(self: &Rc<Self>) {
         let (on, delay) = {
             // Settings are being changed right now: nothing to schedule.
-            let Ok(config) = self.config.try_borrow() else { return };
-            (config.settings.autosave, config.settings.autosave_delay_seconds.max(1))
+            let Ok(config) = self.config.try_borrow() else {
+                return;
+            };
+            (
+                config.settings.autosave,
+                config.settings.autosave_delay_seconds.max(1),
+            )
         };
         if !on {
             self.schedule_recovery();
@@ -219,7 +261,9 @@ impl App {
         // An outside change, a missing or a read only file need a decision,
         // so that is left to a manual save; the status bar says so. Until
         // then the changes go to the recovery file.
-        let blocked = self.with_doc(|d| d.changed_on_disk() || d.is_read_only()).unwrap_or(true);
+        let blocked = self
+            .with_doc(|d| d.changed_on_disk() || d.is_read_only())
+            .unwrap_or(true);
         if blocked {
             self.schedule_recovery();
         } else {
@@ -250,5 +294,52 @@ impl App {
             }
         })
         .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Choice::*;
+
+    fn kinds(e: Error, leaving: bool) -> Vec<Choice> {
+        choices(&e, leaving).into_iter().map(|(_, c)| c).collect()
+    }
+
+    #[test]
+    fn leaving_always_has_a_way_out() {
+        assert_eq!(
+            kinds(Error::ChangedOnDisk, true),
+            [Cancel, Discard, SaveAs, Overwrite]
+        );
+        assert_eq!(kinds(Error::Missing, true), [Cancel, Discard, SaveAs]);
+        assert_eq!(kinds(Error::ReadOnly, true), [Cancel, Discard, SaveAs]);
+        assert_eq!(
+            kinds(Error::Io(std::io::Error::other("disk full")), true),
+            [Cancel, Discard, SaveAs]
+        );
+    }
+
+    #[test]
+    fn saving_by_hand_never_offers_discard() {
+        assert_eq!(
+            kinds(Error::ChangedOnDisk, false),
+            [Cancel, SaveAs, Overwrite]
+        );
+        assert_eq!(kinds(Error::Missing, false), [Cancel, SaveAs]);
+    }
+
+    #[test]
+    fn overwrite_only_after_an_outside_change() {
+        for e in [Error::Missing, Error::ReadOnly, Error::NoSuchNote] {
+            assert!(!kinds(e, true).contains(&Overwrite));
+        }
+    }
+
+    #[test]
+    fn other_errors_are_explained() {
+        let (title, detail) = explain(&Error::Io(std::io::Error::other("disk full")));
+        assert_eq!(title, "Cannot save");
+        assert!(detail.starts_with("disk full"));
     }
 }

@@ -1,17 +1,22 @@
 //! Turns a JSON theme into widget CSS and a GtkSourceView style scheme.
 
 use super::gtk;
-use gtk::{gio, prelude::*};
 use cherrust::core::config::{self, Settings, Theme};
+use gtk::{gio, prelude::*};
 
 /// Theme values go into CSS and XML, so only plain colour syntax passes.
 pub(super) fn color(value: &str) -> &str {
-    let ok = value.chars().all(|c| c.is_ascii_alphanumeric() || "#(),.% ".contains(c));
+    let ok = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "#(),.% ".contains(c));
     if ok { value } else { "#808080" }
 }
 
 fn font(value: &str) -> String {
-    value.chars().filter(|c| !['"', '\\', ';', '{', '}', '\n'].contains(c)).collect()
+    value
+        .chars()
+        .filter(|c| !['"', '\\', ';', '{', '}', '\n'].contains(c))
+        .collect()
 }
 
 pub fn apply(css: &gtk::CssProvider, t: &Theme, s: &Settings) {
@@ -98,9 +103,15 @@ pub struct System {
 
 /// Call before the first `apply`, which changes the theme name.
 pub fn initial_theme() -> String {
-    std::env::var("GTK_THEME").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| {
-        gtk::Settings::default().and_then(|s| s.gtk_theme_name()).map(Into::into).unwrap_or_default()
-    })
+    std::env::var("GTK_THEME")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            gtk::Settings::default()
+                .and_then(|s| s.gtk_theme_name())
+                .map(Into::into)
+                .unwrap_or_default()
+        })
 }
 
 impl System {
@@ -122,7 +133,10 @@ impl System {
         let sources: Vec<_> = wanted
             .into_iter()
             .filter(|(schema, key)| {
-                schemas.as_ref().and_then(|s| s.lookup(schema, true)).is_some_and(|s| s.has_key(key))
+                schemas
+                    .as_ref()
+                    .and_then(|s| s.lookup(schema, true))
+                    .is_some_and(|s| s.has_key(key))
             })
             .map(|(schema, key)| (gio::Settings::new(schema), key))
             .collect();
@@ -132,7 +146,10 @@ impl System {
             // Signals are only sent for keys that were read.
             let _ = settings.string(key);
         }
-        System { sources, initial_theme: initial_theme.into() }
+        System {
+            sources,
+            initial_theme: initial_theme.into(),
+        }
     }
 
     pub fn is_dark(&self) -> bool {

@@ -1,15 +1,27 @@
 //! The toolbar under the menu.
 
 use cherrust::core::config::Settings;
-use gtk4 as gtk;
 use gtk::prelude::*;
+use gtk4 as gtk;
 
 /// Toolbar buttons in groups, as (tooltip, action, icon).
 const TOOLBAR: &[&[(&str, &str, &str)]] = &[
-    &[("New document", "new", "document-new"), ("Open", "open", "document-open"), ("Save", "save", "document-save")],
-    &[("Add node", "add-node", "list-add"), ("Add subnode", "add-subnode", "format-indent-more"), ("Delete node", "delete-node", "list-remove"), ("Trash", "trash", "user-trash")],
+    &[
+        ("New document", "new", "document-new"),
+        ("Open", "open", "document-open"),
+        ("Save", "save", "document-save"),
+    ],
+    &[
+        ("Add node", "add-node", "list-add"),
+        ("Add subnode", "add-subnode", "format-indent-more"),
+        ("Delete node", "delete-node", "list-remove"),
+        ("Trash", "trash", "user-trash"),
+    ],
     &[("Undo", "undo", "edit-undo"), ("Redo", "redo", "edit-redo")],
-    &[("Find", "find", "edit-find"), ("Find and replace", "replace", "edit-find-replace")],
+    &[
+        ("Find", "find", "edit-find"),
+        ("Find and replace", "replace", "edit-find-replace"),
+    ],
 ];
 
 /// The toolbar, and its autosave switch.
@@ -44,7 +56,10 @@ pub(super) fn add_shortcut_hints(bar: &gtk::Box, s: &Settings) {
     let mut child = bar.first_child();
     while let Some(widget) = child {
         child = widget.next_sibling();
-        let button = TOOLBAR.iter().flat_map(|g| g.iter()).find(|(_, action, _)| widget.widget_name() == *action);
+        let button = TOOLBAR
+            .iter()
+            .flat_map(|g| g.iter())
+            .find(|(_, action, _)| widget.widget_name() == *action);
         if let Some((label, action, _)) = button {
             let hint = gtk::accelerator_parse(s.shortcut(action))
                 .map(|(k, m)| format!(" ({})", gtk::accelerator_get_label(k, m)))

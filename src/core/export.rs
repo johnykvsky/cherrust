@@ -2,9 +2,9 @@
 
 use super::doc::{Doc, Kind, ROOT, Result};
 use std::collections::HashSet;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::fs;
 
 pub fn extension(kind: Kind) -> &'static str {
     match kind {
@@ -16,18 +16,25 @@ pub fn extension(kind: Kind) -> &'static str {
 
 /// A node name made safe to use as a file name.
 pub fn file_stem(name: &str) -> String {
-    let mut out: String = name.chars().map(|c| if c == '/' || c.is_control() { '_' } else { c }).collect();
+    let mut out: String = name
+        .chars()
+        .map(|c| if c == '/' || c.is_control() { '_' } else { c })
+        .collect();
     // Leave room for a number and an extension within the 255 byte limit.
     while out.len() > 200 {
         out.pop();
     }
     let out = out.trim().trim_start_matches('.').trim();
-    if out.is_empty() { "untitled".into() } else { out.into() }
+    if out.is_empty() {
+        "untitled".into()
+    } else {
+        out.into()
+    }
 }
 
 /// Writes one node to `path`, replacing it.
-pub fn node(doc: &mut Doc, id: i64, path: &Path) -> Result<()> {
-    fs::write(path, doc.body(id)?)?;
+pub fn node(doc: &Doc, id: i64, path: &Path) -> Result<()> {
+    fs::write(path, doc.read_body(id)?.as_bytes())?;
     Ok(())
 }
 
@@ -35,9 +42,13 @@ pub fn node(doc: &mut Doc, id: i64, path: &Path) -> Result<()> {
 /// folder inside `parent`, so nothing existing is overwritten. A node becomes
 /// a file; its subnodes go into a folder of the same name. Returns the new
 /// folder and the number of files.
-pub fn tree(doc: &mut Doc, root: i64, parent: &Path) -> Result<(PathBuf, usize)> {
+pub fn tree(doc: &Doc, root: i64, parent: &Path) -> Result<(PathBuf, usize)> {
     let name = if root == ROOT {
-        doc.path().file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        doc.path()
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     } else {
         file_stem(doc.name(root))
     };
@@ -48,7 +59,11 @@ pub fn tree(doc: &mut Doc, root: i64, parent: &Path) -> Result<(PathBuf, usize)>
         n += 1;
     }
     fs::create_dir(&target)?;
-    let top = if root == ROOT { doc.children(ROOT).to_vec() } else { vec![root] };
+    let top = if root == ROOT {
+        doc.children(ROOT).to_vec()
+    } else {
+        vec![root]
+    };
     let mut count = 0;
     let mut queue = vec![(top, target.clone())];
     while let Some((ids, dir)) = queue.pop() {
@@ -64,7 +79,7 @@ pub fn tree(doc: &mut Doc, root: i64, parent: &Path) -> Result<(PathBuf, usize)>
                 n += 1;
             }
             let file = format!("{unique}.{ext}");
-            fs::File::create_new(dir.join(&file))?.write_all(doc.body(id)?.as_bytes())?;
+            fs::File::create_new(dir.join(&file))?.write_all(doc.read_body(id)?.as_bytes())?;
             used.insert(file);
             used.insert(unique.clone());
             count += 1;

@@ -11,11 +11,18 @@ pub struct Options {
 }
 
 pub fn build(query: &str, o: Options) -> std::result::Result<Regex, regex::Error> {
-    let mut pattern = if o.regex { query.to_string() } else { regex::escape(query) };
+    let mut pattern = if o.regex {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
     if o.whole_word {
         pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
     }
-    RegexBuilder::new(&pattern).case_insensitive(!o.case_sensitive).multi_line(true).build()
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!o.case_sensitive)
+        .multi_line(true)
+        .build()
 }
 
 pub struct Hit {
@@ -42,7 +49,13 @@ pub fn all_nodes(doc: &Doc, re: &Regex, limit: usize) -> Result<Vec<Hit>> {
         } else {
             continue;
         };
-        hits.push(Hit { node, line: 0, start: 0, end: 0, snippet });
+        hits.push(Hit {
+            node,
+            line: 0,
+            start: 0,
+            end: 0,
+            snippet,
+        });
         if hits.len() >= limit {
             return Ok(hits);
         }
@@ -56,7 +69,9 @@ pub fn all_nodes(doc: &Doc, re: &Regex, limit: usize) -> Result<Vec<Hit>> {
             line += skipped.bytes().filter(|&b| b == b'\n').count();
             byte = m.start();
             let from = body[..m.start()].rfind('\n').map_or(0, |i| i + 1);
-            let to = body[m.start()..].find('\n').map_or(body.len(), |i| m.start() + i);
+            let to = body[m.start()..]
+                .find('\n')
+                .map_or(body.len(), |i| m.start() + i);
             let lead: Vec<char> = body[from..m.start()].chars().rev().take(40).collect();
             let mut snippet: String = lead.into_iter().rev().collect();
             snippet.extend(body[m.start()..to].chars().take(80));
@@ -101,7 +116,8 @@ pub fn names(doc: &Doc, query: &str, limit: usize) -> Vec<i64> {
         .into_iter()
         .filter_map(|id| {
             let c = doc.get(id)?;
-            let score = fuzzy(&query, &c.name).or_else(|| fuzzy(&query, &c.tags).map(|s| s - 20_000))?;
+            let score =
+                fuzzy(&query, &c.name).or_else(|| fuzzy(&query, &c.tags).map(|s| s - 20_000))?;
             Some((score, id))
         })
         .collect();

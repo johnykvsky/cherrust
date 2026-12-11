@@ -20,7 +20,10 @@ jobs:
           sudo apt-get install -y libgtk-4-dev libgtksourceview-5-dev libsqlite3-dev
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+
+      - name: Formatting
+        run: cargo fmt --check
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings

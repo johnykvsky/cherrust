@@ -13,8 +13,8 @@ mod tree;
 use cherrust::core::config::{self, Config, DocState, State};
 use cherrust::core::doc::{Doc, Error, Kind, Props, ROOT};
 use cherrust::core::export;
-use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
+use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,14 @@ pub const APP_ID: &str = "io.github.cherrust";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Actions that only apply while the editor has focus.
-const EDITOR_ACTIONS: &[&str] = &["undo", "redo", "delete-line", "duplicate-line", "line-up", "line-down"];
+const EDITOR_ACTIONS: &[&str] = &[
+    "undo",
+    "redo",
+    "delete-line",
+    "duplicate-line",
+    "line-up",
+    "line-down",
+];
 
 pub struct App {
     pub app: gtk::Application,
@@ -131,7 +138,11 @@ impl App {
             .build();
         tree.scroll.set_visible(state.tree_visible);
 
-        let status_left = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+        let status_left = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .build();
         let status_right = gtk::Label::builder().xalign(1.0).build();
         let status = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         status.add_css_class("statusbar");
@@ -140,7 +151,9 @@ impl App {
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let recent_menu = gio::Menu::new();
-        root.append(&gtk::PopoverMenuBar::from_model(Some(&menu::menu(&recent_menu))));
+        root.append(&gtk::PopoverMenuBar::from_model(Some(&menu::menu(
+            &recent_menu,
+        ))));
         let (toolbar, autosave_toggle) = toolbar::build();
         root.append(&toolbar);
         root.append(&paned);
@@ -149,7 +162,11 @@ impl App {
 
         let css = gtk::CssProvider::new();
         if let Some(display) = gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
         }
 
         let this = Rc::new(App {
@@ -182,12 +199,20 @@ impl App {
         let open_recent = gio::SimpleAction::new("open-recent", Some(glib::VariantTy::STRING));
         let weak = Rc::downgrade(&this);
         open_recent.connect_activate(move |_, target| {
-            let (Some(app), Some(path)) = (weak.upgrade(), target.and_then(|t| t.str().map(PathBuf::from))) else { return };
+            let (Some(app), Some(path)) = (
+                weak.upgrade(),
+                target.and_then(|t| t.str().map(PathBuf::from)),
+            ) else {
+                return;
+            };
             app.leave_document(move |app| {
                 if path.exists() {
                     app.open(&path);
                 } else {
-                    app.error("Cannot open the document", format!("{} no longer exists", path.display()));
+                    app.error(
+                        "Cannot open the document",
+                        format!("{} no longer exists", path.display()),
+                    );
                 }
             });
         });
@@ -208,7 +233,9 @@ impl App {
         let keys = gtk::EventControllerKey::new();
         let app_ref = this.clone();
         keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let held = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK;
+            let held = gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SHIFT_MASK;
             if key != gdk::Key::Escape || modifiers.intersects(held) {
                 return glib::Propagation::Proceed;
             }
@@ -255,8 +282,9 @@ impl App {
         let s = &config.settings;
         theme::apply(&self.css, &theme, s);
         self.editor.apply(s, &theme);
-        self.find.set_color(self, theme::color(&theme.search_match_bg));
-        if self.tree.set_icons(&s.tree_icons) {
+        self.find
+            .set_color(self, theme::color(&theme.search_match_bg));
+        if self.tree.set_icons(s.tree_icons) {
             self.tree.refresh(self, self.editor.node());
         }
 
@@ -264,7 +292,8 @@ impl App {
             if !EDITOR_ACTIONS.contains(action) {
                 let key = s.shortcut(action);
                 let keys: &[&str] = if key.is_empty() { &[] } else { &[key] };
-                self.app.set_accels_for_action(&format!("win.{action}"), keys);
+                self.app
+                    .set_accels_for_action(&format!("win.{action}"), keys);
             }
         }
         self.editor.set_shortcuts(s, EDITOR_ACTIONS);
@@ -322,7 +351,11 @@ impl App {
     fn report_problems(&self) {
         let problems = std::mem::take(&mut self.config.borrow_mut().problems);
         if !problems.is_empty() {
-            dialogs::message(&self.window, "Configuration problem, using defaults", &problems.join("\n"));
+            dialogs::message(
+                &self.window,
+                "Configuration problem, using defaults",
+                &problems.join("\n"),
+            );
         }
     }
 
@@ -423,7 +456,8 @@ impl App {
         dialogs::ask(
             &self.window,
             "The file was changed by another program",
-            "You also have unsaved changes. Reloading discards yours.",
+            "You also have unsaved changes. Reload discards them. If you keep yours, notes you have not \
+             opened yet show the other program's version, and saving asks before overwriting it.",
             &["Keep mine", "Reload"],
             move |answer| {
                 if answer == 1 {
@@ -434,7 +468,9 @@ impl App {
     }
 
     fn reload(self: &Rc<Self>) {
-        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else { return };
+        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else {
+            return;
+        };
         // On failure keep what we have; the next check tries again.
         let Ok(doc) = Doc::open(&path) else { return };
         let node = self.editor.node();
@@ -446,7 +482,9 @@ impl App {
         self.discard_recovery();
         self.editor.reset();
         self.find.clear_results();
-        let select = node.filter(|&n| doc.exists(n)).or_else(|| doc.children(ROOT).first().copied());
+        let select = node
+            .filter(|&n| doc.exists(n))
+            .or_else(|| doc.children(ROOT).first().copied());
         self.doc.replace(Some(doc));
         self.tree.load(self, expanded, select);
         if select == node {
@@ -466,28 +504,40 @@ impl App {
         self.sync();
         let app = self.clone();
         if what == "export-node" {
-            let Some(node) = self.editor.node() else { return };
+            let Some(node) = self.editor.node() else {
+                return;
+            };
             let name = self.with_doc(|d| {
                 let p = d.get(node)?;
-                Some(format!("{}.{}", export::file_stem(&p.name), export::extension(p.kind)))
+                Some(format!(
+                    "{}.{}",
+                    export::file_stem(&p.name),
+                    export::extension(p.kind)
+                ))
             });
             let Some(name) = name.flatten() else { return };
             dialogs::save_any(&self.window, &name, move |path| {
-                let result = app.with_doc_mut(|d| export::node(d, node, &path));
+                let result = app.with_doc(|d| export::node(d, node, &path));
                 if let Some(Err(e)) = result {
                     app.error("Export failed", e);
                 }
             });
             return;
         }
-        let root = if what == "export-all" { Some(ROOT) } else { self.editor.node() };
+        let root = if what == "export-all" {
+            Some(ROOT)
+        } else {
+            self.editor.node()
+        };
         let Some(root) = root else { return };
         dialogs::pick_folder(&self.window, "Export into folder", move |folder| {
-            let result = app.with_doc_mut(|d| export::tree(d, root, &folder));
+            let result = app.with_doc(|d| export::tree(d, root, &folder));
             match result {
-                Some(Ok((target, count))) => {
-                    dialogs::message(&app.window, "Exported", &format!("{count} files in {}", target.display()))
-                }
+                Some(Ok((target, count))) => dialogs::message(
+                    &app.window,
+                    "Exported",
+                    &format!("{count} files in {}", target.display()),
+                ),
                 Some(Err(e)) => app.error("Export failed", e),
                 None => {}
             }
@@ -504,7 +554,9 @@ impl App {
             state.last_document = Some(path.clone());
             let saved = state.documents.get(&path.display().to_string());
             (
-                saved.map(|d| d.expanded.iter().copied().collect::<HashSet<_>>()).unwrap_or_default(),
+                saved
+                    .map(|d| d.expanded.iter().copied().collect::<HashSet<_>>())
+                    .unwrap_or_default(),
                 saved.map_or(ROOT, |d| d.selected),
             )
         };
@@ -512,7 +564,11 @@ impl App {
         self.ignored.set(None);
         self.editor.reset();
         self.find.clear_results();
-        let first = if doc.exists(selected) { Some(selected) } else { doc.children(ROOT).first().copied() };
+        let first = if doc.exists(selected) {
+            Some(selected)
+        } else {
+            doc.children(ROOT).first().copied()
+        };
         self.doc.replace(Some(doc));
         self.tree.load(self, expanded, first);
         self.update_title();
@@ -523,9 +579,17 @@ impl App {
         let doc = self.doc.borrow();
         let Some(doc) = doc.as_ref() else { return };
         let path = doc.path();
-        let expanded = self.tree.expanded().into_iter().filter(|&id| doc.exists(id)).collect();
+        let expanded = self
+            .tree
+            .expanded()
+            .into_iter()
+            .filter(|&id| doc.exists(id))
+            .collect();
         let selected = self.editor.node().unwrap_or(ROOT);
-        self.state.borrow_mut().documents.insert(path.display().to_string(), DocState { expanded, selected });
+        self.state
+            .borrow_mut()
+            .documents
+            .insert(path.display().to_string(), DocState { expanded, selected });
     }
 
     /// Copies edited text from the editor into the document.
@@ -541,19 +605,27 @@ impl App {
 
     pub fn update_title(&self) {
         let doc = self.doc.borrow();
-        let mark = if self.editor.is_modified() || doc.as_ref().is_some_and(Doc::is_dirty) { "*" } else { "" };
+        let mark = if self.editor.is_modified() || doc.as_ref().is_some_and(Doc::is_dirty) {
+            "*"
+        } else {
+            ""
+        };
         match doc.as_ref() {
             Some(d) => {
                 let path = d.path();
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let folder = path.parent().map(short_path).unwrap_or_default();
-                self.window.set_title(Some(&format!("{mark}{name} ({folder}) — cherrust {VERSION}")));
+                self.window.set_title(Some(&format!(
+                    "{mark}{name} ({folder}) — cherrust {VERSION}"
+                )));
                 let node = self.editor.node();
-                self.status_left.set_text(&node.map(|n| d.breadcrumb(n)).unwrap_or_default());
+                self.status_left
+                    .set_text(&node.map(|n| d.breadcrumb(n)).unwrap_or_default());
             }
             None => {
                 self.window.set_title(Some(&format!("cherrust {VERSION}")));
-                self.status_left.set_text("No document: use File → New or Open");
+                self.status_left
+                    .set_text("No document: use File → New or Open");
             }
         }
         drop(doc);
@@ -566,7 +638,9 @@ impl App {
             return;
         };
         let doc = self.doc.borrow();
-        let Some(c) = doc.as_ref().and_then(|d| d.get(node)) else { return };
+        let Some(c) = doc.as_ref().and_then(|d| d.get(node)) else {
+            return;
+        };
         let (line, column) = self.editor.position();
         let ro = if c.read_only { "  read only" } else { "" };
         let saved = if let Some(problem) = self.save_problem() {
@@ -576,7 +650,10 @@ impl App {
         } else {
             "saved"
         };
-        self.status_right.set_text(&format!("{}{ro}  Ln {line}, Col {column}  {saved}", c.kind.as_str()));
+        self.status_right.set_text(&format!(
+            "{}{ro}  Ln {line}, Col {column}  {saved}",
+            c.kind.as_str()
+        ));
     }
 
     /// Shows a node in the editor.
@@ -628,9 +705,14 @@ impl App {
             return;
         }
         let selected = self.editor.node();
-        let kind = selected.and_then(|n| self.with_doc(|d| d.get(n).map(|p| p.kind)).flatten()).unwrap_or(Kind::Text);
+        let kind = selected
+            .and_then(|n| self.with_doc(|d| d.get(n).map(|p| p.kind)).flatten())
+            .unwrap_or(Kind::Text);
         let app = self.clone();
-        let blank = Props { kind, ..Default::default() };
+        let blank = Props {
+            kind,
+            ..Default::default()
+        };
         dialogs::properties(&self.window, "New node", &blank, move |p| {
             app.edit_tree(|doc| {
                 let id = match selected {
@@ -646,8 +728,12 @@ impl App {
     }
 
     fn edit_properties(self: &Rc<Self>) {
-        let Some(node) = self.editor.node() else { return };
-        let Some(current) = self.with_doc(|d| d.get(node).cloned()).flatten() else { return };
+        let Some(node) = self.editor.node() else {
+            return;
+        };
+        let Some(current) = self.with_doc(|d| d.get(node).cloned()).flatten() else {
+            return;
+        };
         let app = self.clone();
         dialogs::properties(&self.window, "Node properties", &current, move |p| {
             app.edit_tree(|doc| {
@@ -660,7 +746,9 @@ impl App {
 
     /// Moves the node to the trash, from where it can be restored.
     fn delete_node(self: &Rc<Self>) {
-        let Some(node) = self.editor.node() else { return };
+        let Some(node) = self.editor.node() else {
+            return;
+        };
         self.edit_tree(|doc| {
             let parent = doc.parent(node);
             let siblings = doc.children(parent);
@@ -676,7 +764,9 @@ impl App {
     }
 
     fn move_node(self: &Rc<Self>, step: fn(&mut Doc, i64) -> bool) {
-        let Some(node) = self.editor.node() else { return };
+        let Some(node) = self.editor.node() else {
+            return;
+        };
         self.edit_tree(|doc| {
             step(doc, node);
             Ok(Some(node))
@@ -687,7 +777,9 @@ impl App {
         match name {
             "new" => self.leave_document(|app| {
                 let app2 = app.clone();
-                dialogs::save_file(&app.window, None, "notes.crb", move |path| app2.create(&path));
+                dialogs::save_file(&app.window, None, "notes.crb", move |path| {
+                    app2.create(&path)
+                });
             }),
             "open" => self.leave_document(|app| {
                 let app2 = app.clone();
@@ -712,7 +804,9 @@ impl App {
             "add-node" => self.add_node(false),
             "add-subnode" => self.add_node(true),
             "duplicate-node" => {
-                let Some(node) = self.editor.node() else { return };
+                let Some(node) = self.editor.node() else {
+                    return;
+                };
                 self.edit_tree(|doc| doc.duplicate(node));
             }
             "node-properties" => self.edit_properties(),
@@ -756,15 +850,23 @@ impl App {
             }
             "toggle-watch" => self.change_settings(|s| s.watch_file = !s.watch_file),
             "toggle-toolbar" => self.change_settings(|s| s.toolbar = !s.toolbar),
-            "icons-stars" => self.change_settings(|s| s.tree_icons = "stars".into()),
-            "icons-type" => self.change_settings(|s| s.tree_icons = "type".into()),
-            "icons-none" => self.change_settings(|s| s.tree_icons = "none".into()),
-            "zoom-in" => self.change_settings(|s| s.editor_font_size = (s.editor_font_size + 1).min(72)),
-            "zoom-out" => self.change_settings(|s| s.editor_font_size = s.editor_font_size.saturating_sub(1).max(6)),
-            "zoom-reset" => self.change_settings(|s| s.editor_font_size = config::Settings::default().editor_font_size),
+            "icons-stars" => self.change_settings(|s| s.tree_icons = config::TreeIcons::Stars),
+            "icons-type" => self.change_settings(|s| s.tree_icons = config::TreeIcons::Type),
+            "icons-none" => self.change_settings(|s| s.tree_icons = config::TreeIcons::None),
+            "zoom-in" => {
+                self.change_settings(|s| s.editor_font_size = (s.editor_font_size + 1).min(72))
+            }
+            "zoom-out" => self.change_settings(|s| {
+                s.editor_font_size = s.editor_font_size.saturating_sub(1).max(6)
+            }),
+            "zoom-reset" => self.change_settings(|s| {
+                s.editor_font_size = config::Settings::default().editor_font_size
+            }),
             "open-config" => {
                 let uri = gio::File::for_path(config::config_dir()).uri();
-                if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+                if let Err(e) =
+                    gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
+                {
                     self.error("Cannot open the settings folder", e);
                 }
             }

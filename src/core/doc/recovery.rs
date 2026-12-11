@@ -82,12 +82,22 @@ impl Doc {
                 body: n.body.clone().filter(|_| n.dirty_body),
             })
             .collect();
-        let changes = Recovery { pid: process::id(), base: self.stamp, nodes, purged: self.purged.clone() };
+        let changes = Recovery {
+            pid: process::id(),
+            base: self.stamp,
+            nodes,
+            purged: self.purged.clone(),
+        };
         let path = self.recovery_path();
         let mut tmp = path.clone().into_os_string();
         tmp.push(".new");
         // Readable by the owner only, whatever the document's permissions are.
-        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
         file.write_all(&serde_json::to_vec(&changes)?)?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
@@ -111,7 +121,9 @@ impl Doc {
     /// Looks for changes left behind by an earlier run.
     pub fn find_recovery(&self) -> Found {
         let path = self.recovery_path();
-        let Ok(text) = fs::read(&path) else { return Found::Nothing };
+        let Ok(text) = fs::read(&path) else {
+            return Found::Nothing;
+        };
         match serde_json::from_slice::<Recovery>(&text) {
             // Another window has the document open: the file is in use.
             Ok(r) if running_elsewhere(r.pid) => Found::Nothing,
@@ -133,7 +145,12 @@ impl Doc {
             let old = self.nodes.remove(&e.id);
             let dirty_body = e.body.is_some();
             let node = Node {
-                props: Props { name: e.name, kind: Kind::parse(&e.kind), tags: e.tags, read_only: e.read_only },
+                props: Props {
+                    name: e.name,
+                    kind: Kind::parse(&e.kind),
+                    tags: e.tags,
+                    read_only: e.read_only,
+                },
                 parent: e.parent,
                 children: Vec::new(),
                 position: e.position,

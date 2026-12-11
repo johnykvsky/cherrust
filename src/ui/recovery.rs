@@ -1,7 +1,7 @@
 //! Crash recovery: with autosave off, unsaved changes are noted on disk.
 
 use super::{App, dialogs};
-use cherrust::core::doc::{Doc, Found, Recovery, ROOT};
+use cherrust::core::doc::{Doc, Found, ROOT, Recovery};
 use gtk4::glib;
 use std::rc::Rc;
 use std::time::Duration;
@@ -85,7 +85,9 @@ impl App {
         let select = match self.doc.borrow_mut().as_mut() {
             Some(doc) => {
                 doc.apply_recovery(changes);
-                selected.filter(|&n| doc.exists(n)).or_else(|| doc.children(ROOT).first().copied())
+                selected
+                    .filter(|&n| doc.exists(n))
+                    .or_else(|| doc.children(ROOT).first().copied())
             }
             None => return,
         };

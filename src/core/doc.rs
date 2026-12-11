@@ -10,7 +10,6 @@ pub use recovery::{Found, Recovery};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +49,8 @@ pub enum Error {
     Missing,
     /// The file or its folder cannot be written.
     ReadOnly,
+    /// The note is not in the document, or no longer in its file.
+    NoSuchNote,
     NotADocument,
     NewerVersion,
 }
@@ -62,8 +63,14 @@ impl std::fmt::Display for Error {
             Error::ChangedOnDisk => write!(f, "the file was changed by another program"),
             Error::Missing => write!(f, "the file was moved or deleted"),
             Error::ReadOnly => write!(f, "the file is read only"),
+            Error::NoSuchNote => write!(
+                f,
+                "the note is not in the file; another program may have deleted it"
+            ),
             Error::NotADocument => write!(f, "not a cherrust document"),
-            Error::NewerVersion => write!(f, "the document was made by a newer version of cherrust"),
+            Error::NewerVersion => {
+                write!(f, "the document was made by a newer version of cherrust")
+            }
         }
     }
 }
@@ -104,7 +111,10 @@ impl Kind {
     }
 
     fn parse(s: &str) -> Kind {
-        Kind::ALL.into_iter().find(|k| k.as_str() == s).unwrap_or_default()
+        Kind::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .unwrap_or_default()
     }
 }
 
@@ -152,15 +162,32 @@ pub struct Doc {
 }
 
 fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// An id for a new node: the time in microseconds, or `least` if that is
 /// larger. Counting up from the highest id would let two programs editing the
 /// same file give their new nodes the same one.
 fn new_id(least: i64) -> i64 {
-    let micros = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64);
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as i64);
     micros.max(least)
+}
+
+/// Reads a text from the file. A note without a text row is empty; one
+/// without a node row was deleted by another program.
+fn read_body(db: &Connection, id: i64) -> Result<String> {
+    let text: Option<Option<String>> = db
+        .query_row(
+            "SELECT body.text FROM node LEFT JOIN body ON body.node_id = node.id WHERE node.id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    text.map(Option::unwrap_or_default).ok_or(Error::NoSuchNote)
 }
 
 fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -290,7 +317,8 @@ impl Doc {
     /// and deletion time.
     fn link(&mut self) {
         self.repair();
-        let mut order: Vec<(usize, i64)> = self.nodes.iter().map(|(&id, n)| (n.position, id)).collect();
+        let mut order: Vec<(usize, i64)> =
+            self.nodes.iter().map(|(&id, n)| (n.position, id)).collect();
         order.sort_unstable();
         self.top.clear();
         for n in self.nodes.values_mut() {
@@ -390,15 +418,37 @@ impl Doc {
         names.join(" / ")
     }
 
+    /// The text of a note, read from the file on first use and then kept.
     pub fn body(&mut self, id: i64) -> Result<&str> {
-        let node = self.nodes.get_mut(&id).ok_or(Error::NotADocument)?;
+        let node = self.nodes.get_mut(&id).ok_or(Error::NoSuchNote)?;
         if node.body.is_none() {
-            let text: Option<String> = connect(&self.path)?
-                .query_row("SELECT text FROM body WHERE node_id=?1", [id], |r| r.get(0))
-                .optional()?;
-            node.body = Some(text.unwrap_or_default());
+            node.body = Some(read_body(&connect(&self.path)?, id)?);
         }
         Ok(node.body.as_deref().unwrap_or_default())
+    }
+
+    /// The text of a note, without keeping it in memory.
+    pub fn read_body(&self, id: i64) -> Result<std::borrow::Cow<'_, str>> {
+        match self
+            .nodes
+            .get(&id)
+            .ok_or(Error::NoSuchNote)?
+            .body
+            .as_deref()
+        {
+            Some(body) => Ok(body.into()),
+            None => Ok(read_body(&connect(&self.path)?, id)?.into()),
+        }
+    }
+
+    /// Forgets the text of a note that has no unsaved changes, to free
+    /// memory. It is read again when needed.
+    pub fn unload(&mut self, id: i64) {
+        if let Some(n) = self.nodes.get_mut(&id)
+            && !n.dirty_body
+        {
+            n.body = None;
+        }
     }
 
     /// Calls `f` with (node id, text) for every node of the tree, in order,
@@ -426,21 +476,23 @@ impl Doc {
 
     pub fn set_body(&mut self, id: i64, text: String) {
         if let Some(n) = self.nodes.get_mut(&id)
-            && n.body.as_deref() != Some(&text) {
-                n.body = Some(text);
-                n.dirty_body = true;
-                n.dirty = true;
-                n.modified = now();
-            }
+            && n.body.as_deref() != Some(&text)
+        {
+            n.body = Some(text);
+            n.dirty_body = true;
+            n.dirty = true;
+            n.modified = now();
+        }
     }
 
     pub fn set_props(&mut self, id: i64, props: Props) {
         if let Some(n) = self.nodes.get_mut(&id)
-            && n.props != props {
-                n.props = props;
-                n.dirty = true;
-                n.modified = now();
-            }
+            && n.props != props
+        {
+            n.props = props;
+            n.dirty = true;
+            n.modified = now();
+        }
     }
 
     fn siblings(&mut self, parent: i64) -> &mut Vec<i64> {
@@ -463,7 +515,10 @@ impl Doc {
     }
 
     fn index_of(&self, id: i64) -> usize {
-        self.children(self.parent(id)).iter().position(|&c| c == id).unwrap_or(0)
+        self.children(self.parent(id))
+            .iter()
+            .position(|&c| c == id)
+            .unwrap_or(0)
     }
 
     fn insert(&mut self, parent: i64, index: usize, props: Props, body: String) -> i64 {
@@ -492,7 +547,11 @@ impl Doc {
 
     /// Adds a node as the last child of `parent`.
     pub fn add_child(&mut self, parent: i64, name: &str, kind: Kind) -> i64 {
-        let props = Props { name: name.into(), kind, ..Default::default() };
+        let props = Props {
+            name: name.into(),
+            kind,
+            ..Default::default()
+        };
         self.insert(parent, usize::MAX, props, String::new())
     }
 
@@ -502,7 +561,11 @@ impl Doc {
             return self.add_child(ROOT, name, kind);
         }
         let (parent, index) = (self.parent(sibling), self.index_of(sibling) + 1);
-        let props = Props { name: name.into(), kind, ..Default::default() };
+        let props = Props {
+            name: name.into(),
+            kind,
+            ..Default::default()
+        };
         self.insert(parent, index, props, String::new())
     }
 
@@ -530,7 +593,9 @@ impl Doc {
 
     /// Moves a node under `parent`, placed before the child now at `index`.
     pub fn move_to(&mut self, id: i64, parent: i64, index: usize) -> bool {
-        if !self.exists(id) || (parent != ROOT && (!self.exists(parent) || self.is_inside(parent, id))) {
+        if !self.exists(id)
+            || (parent != ROOT && (!self.exists(parent) || self.is_inside(parent, id)))
+        {
             return false;
         }
         let (old_parent, old_index) = (self.parent(id), self.index_of(id));
@@ -616,13 +681,19 @@ impl Doc {
 
     /// Deleted subtrees as (node id, time of deletion), newest first.
     pub fn trash(&self) -> Vec<(i64, i64)> {
-        self.trash.iter().rev().map(|&id| (id, self.nodes[&id].deleted.unwrap_or(0))).collect()
+        self.trash
+            .iter()
+            .rev()
+            .map(|&id| (id, self.nodes[&id].deleted.unwrap_or(0)))
+            .collect()
     }
 
     /// Puts a trashed node back where it was, or at the top level if its
     /// parent is gone.
     pub fn restore(&mut self, id: i64) -> bool {
-        let Some(i) = self.trash.iter().position(|&t| t == id) else { return false };
+        let Some(i) = self.trash.iter().position(|&t| t == id) else {
+            return false;
+        };
         self.trash.remove(i);
         let n = &self.nodes[&id];
         let (parent, index) = if n.parent == ROOT || self.exists(n.parent) {
@@ -642,7 +713,12 @@ impl Doc {
 
     /// Removes everything in the trash for good.
     pub fn empty_trash(&mut self) {
-        let doomed: Vec<i64> = self.nodes.keys().copied().filter(|&id| !self.exists(id)).collect();
+        let doomed: Vec<i64> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&id| !self.exists(id))
+            .collect();
         for id in doomed {
             self.nodes.remove(&id);
             self.purged.push(id);
@@ -681,7 +757,7 @@ impl Doc {
             return Err(Error::ReadOnly);
         }
         if outside || !self.backed_up {
-            rotate_backups(&self.path, backups)?;
+            rotate_backups(&db, &self.path, backups)?;
             self.backed_up = true;
         }
         let tx = db.transaction()?;
@@ -749,11 +825,7 @@ impl Doc {
         }
         let old_recovery = self.has_recovery.then(|| self.recovery_path());
         let lost = if source {
-            fs::copy(&self.path, &path)?;
-            // The copy gets the permissions of a possibly read only original.
-            let mut permissions = fs::metadata(&path)?.permissions();
-            permissions.set_mode(permissions.mode() | 0o200);
-            fs::set_permissions(&path, permissions)?;
+            snapshot(&connect(&self.path)?, &path)?;
             0
         } else {
             create_file(&path)?;
@@ -788,7 +860,21 @@ impl Doc {
     }
 }
 
-fn rotate_backups(path: &Path, count: u32) -> std::io::Result<()> {
+/// Copies the database to `target`, replacing it. SQLite makes the copy, so
+/// it is consistent even if another program writes meanwhile; a plain file
+/// copy could catch half of a write. The copy is writable even when the
+/// original is not.
+fn snapshot(db: &Connection, target: &Path) -> Result<()> {
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".new");
+    let _ = fs::remove_file(&tmp);
+    db.backup(MAIN_DB, &tmp, rusqlite::backup::NO_PROGRESS)?;
+    fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+/// Keeps up to `count` older versions as `name~`, `name~~` and so on.
+fn rotate_backups(db: &Connection, path: &Path, count: u32) -> Result<()> {
     if count == 0 {
         return Ok(());
     }
@@ -802,6 +888,5 @@ fn rotate_backups(path: &Path, count: u32) -> std::io::Result<()> {
             fs::rename(name(n), name(n + 1))?;
         }
     }
-    fs::copy(path, name(1))?;
-    Ok(())
+    snapshot(db, &name(1))
 }

@@ -27,10 +27,11 @@ fn marker(s: &str) -> Option<(usize, String)> {
         let tail = s[1..].strip_prefix(' ')?;
         for done in ["[ ]", "[x]", "[X]"] {
             if let Some(t) = tail.strip_prefix(done)
-                && (t.is_empty() || t.starts_with(' ')) {
-                    let len = 5 + usize::from(!t.is_empty());
-                    return Some((len, format!("{bullet} [ ] ")));
-                }
+                && (t.is_empty() || t.starts_with(' '))
+            {
+                let len = 5 + usize::from(!t.is_empty());
+                return Some((len, format!("{bullet} [ ] ")));
+            }
         }
         return Some((2, format!("{bullet} ")));
     }
@@ -71,7 +72,15 @@ mod tests {
 
     #[test]
     fn other_lines_are_left_alone() {
-        for line in ["", "text", "-5 degrees", "**bold**", "1.5 litres", "---", "-"] {
+        for line in [
+            "",
+            "text",
+            "-5 degrees",
+            "**bold**",
+            "1.5 litres",
+            "---",
+            "-",
+        ] {
             assert_eq!(on_enter(line, ""), None, "{line}");
         }
     }
