@@ -29,6 +29,9 @@ pub struct Settings {
     pub continue_lists: bool,
     /// Esc closes the app, when nothing else needs the key.
     pub close_on_escape: bool,
+    /// Show an icon in the system tray, where Esc hides the window instead of
+    /// closing the app.
+    pub minimize_to_tray: bool,
     pub tab_width: u32,
     pub spaces_instead_of_tabs: bool,
     /// Save changes shortly after they are made, and on quit.
@@ -131,6 +134,7 @@ impl Default for Settings {
             auto_indent: true,
             continue_lists: true,
             close_on_escape: true,
+            minimize_to_tray: false,
             tab_width: 4,
             spaces_instead_of_tabs: true,
             autosave: false,

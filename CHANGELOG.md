@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `"minimize_to_tray": true` shows an icon in the system tray, and Esc hides the window there
+  instead of closing the app. Off by default.
+
 ## 0.0.4
 
 ### Fixed

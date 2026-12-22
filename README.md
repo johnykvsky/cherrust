@@ -83,6 +83,10 @@ make                        # list all targets
   item ends the list, Shift+Enter is a plain newline.
 - Esc closes the app, saving first (or asking, with autosave off). If the find bar, a menu or a
   dialog is open, Esc closes that instead.
+- With `"minimize_to_tray": true`, Esc hides the window and the app keeps running. Click the tray
+  icon to bring it back. Unsaved changes stay unsaved, unless autosave is on. The close button and
+  Ctrl+Q still quit. Without a system tray (GNOME needs the AppIndicator extension), Esc closes the
+  app as usual.
 - Before the first write after opening, the previous version is copied to `notes.crb~`.
 - Deleted notes stay in the trash until it is emptied. That erases their text from the file at the
   next save; backups still have it.
@@ -102,6 +106,7 @@ make                        # list all targets
 | `watch_file` | `false`, `true`: reload when another program changes the file |
 | `continue_lists` | `true`, `false` |
 | `close_on_escape` | `true`, `false` |
+| `minimize_to_tray` | `false`, `true`: show a tray icon, and let Esc hide the window there |
 
 Edits to the file apply at the next start, or when you toggle a view option.
 

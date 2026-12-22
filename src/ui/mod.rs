@@ -10,6 +10,7 @@ mod save;
 mod tests;
 mod theme;
 mod toolbar;
+mod tray;
 mod tree;
 
 use cherrust::core::config::{self, Config, DocState};
@@ -70,6 +71,10 @@ pub struct App {
     ignored: Cell<Option<(SystemTime, u64)>>,
     css: gtk::CssProvider,
     closing: Cell<bool>,
+    /// Present only with "minimize_to_tray".
+    tray: RefCell<Option<tray::Tray>>,
+    /// The window is hidden, and the tray icon brings it back.
+    in_tray: Cell<bool>,
     toolbar: gtk::Box,
     autosave_toggle: gtk::CheckButton,
     /// Present only while the theme is "auto".
@@ -204,6 +209,8 @@ impl App {
             ignored: Cell::new(None),
             css,
             closing: Cell::new(false),
+            tray: Default::default(),
+            in_tray: Cell::new(false),
             toolbar,
             autosave_toggle,
             system: Default::default(),
@@ -248,6 +255,14 @@ impl App {
                 app.show_toggles();
             }
         });
+        let weak = Rc::downgrade(&this);
+        this.window.connect_title_notify(move |_| {
+            if let Some(app) = weak.upgrade()
+                && let Some(tray) = app.tray.borrow().as_ref()
+            {
+                tray.title_changed();
+            }
+        });
         tree::connect(&this);
         editor::connect(&this);
         find::connect(&this);
@@ -272,9 +287,13 @@ impl App {
                 // The focus is outside the find bar: close that first.
                 app_ref.find.close(&app_ref);
             } else if app_ref.config.borrow().settings.close_on_escape {
-                // Like the close button. Saving is synchronous, so it is
-                // complete before the window goes away.
-                app_ref.window.close();
+                if app_ref.tray.borrow().as_ref().is_some_and(|t| t.is_shown()) {
+                    app_ref.minimize_to_tray();
+                } else {
+                    // Like the close button. Saving is synchronous, so it is
+                    // complete before the window goes away.
+                    app_ref.window.close();
+                }
             }
             glib::Propagation::Stop
         });
@@ -328,6 +347,7 @@ impl App {
             self.cancel_autosave();
         }
         self.watch(s.watch_file);
+        self.use_tray(s.minimize_to_tray);
         self.show_toggles();
     }
 
@@ -378,6 +398,51 @@ impl App {
             })
         });
         system.is_dark()
+    }
+
+    /// Adds or removes the tray icon.
+    fn use_tray(self: &Rc<Self>, on: bool) {
+        if !on {
+            self.tray.take();
+        } else if self.tray.borrow().is_none() {
+            match tray::Tray::new(self) {
+                Ok(tray) => {
+                    self.tray.replace(Some(tray));
+                }
+                Err(e) => eprintln!("cannot use the system tray: {e}"),
+            }
+        }
+    }
+
+    /// Hides the window and keeps running. With autosave, changes are saved
+    /// first; without, they stay as they are, unsaved but in the recovery file.
+    fn minimize_to_tray(self: &Rc<Self>) {
+        let hide = |app: &Rc<App>| {
+            app.remember_window();
+            app.in_tray.set(true);
+            app.window.set_visible(false);
+        };
+        if self.is_dirty() && self.config.borrow().settings.autosave {
+            self.save_then(hide);
+        } else {
+            hide(self);
+        }
+    }
+
+    fn show_window(&self) {
+        self.in_tray.set(false);
+        self.window.present();
+    }
+
+    fn quit_from_tray(self: &Rc<Self>) {
+        // Questions need the window, and an open one needs its answer first.
+        let asking = dialog_open();
+        if asking || self.is_dirty() {
+            self.show_window();
+        }
+        if !asking {
+            self.quit();
+        }
     }
 
     /// Starts or stops looking for outside changes every two seconds.
@@ -496,11 +561,7 @@ impl App {
     /// Picks up changes that another program made to the document.
     fn check_disk(self: &Rc<Self>) {
         // Not under an open dialog: it may refer to nodes that would change.
-        let busy = gtk::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Window>().ok())
-            .any(|w| w.is_modal() && w.is_visible());
-        if busy {
+        if dialog_open() {
             return;
         }
         let now = match self.doc.borrow().as_ref() {
@@ -517,6 +578,10 @@ impl App {
         }
         if !self.is_dirty() {
             self.reload();
+            return;
+        }
+        // Ask when the window is back.
+        if self.in_tray.get() {
             return;
         }
         self.ignored.set(now);
@@ -959,6 +1024,13 @@ impl App {
             _ => unreachable!("action {name}"),
         }
     }
+}
+
+fn dialog_open() -> bool {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .any(|w| w.is_modal() && w.is_visible())
 }
 
 /// The path with the home folder written as `~`.

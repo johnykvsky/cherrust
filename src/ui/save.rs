@@ -190,26 +190,34 @@ impl App {
     pub(super) fn quit(self: &Rc<Self>) {
         self.leave_document(|app| {
             app.remember_document();
-            let document = app.with_doc(|d| d.path().to_path_buf());
-            let stored = config::update_state(|state| {
-                state.maximized = app.window.is_maximized();
-                if !state.maximized {
-                    (state.width, state.height) = app.window.default_size();
-                }
-                state.tree_visible = app.tree.scroll.get_visible();
-                if state.tree_visible {
-                    state.pane = app.paned.position();
-                }
-                if document.is_some() {
-                    state.last_document = document;
-                }
-            });
-            if let Err(e) = stored {
-                eprintln!("cannot save window state: {e}");
+            // A hidden window was remembered when it was hidden.
+            if !app.in_tray.get() {
+                app.remember_window();
             }
             app.closing.set(true);
             app.window.close();
         });
+    }
+
+    /// Stores the size of the window and which document it shows.
+    pub(super) fn remember_window(&self) {
+        let document = self.with_doc(|d| d.path().to_path_buf());
+        let stored = config::update_state(|state| {
+            state.maximized = self.window.is_maximized();
+            if !state.maximized {
+                (state.width, state.height) = self.window.default_size();
+            }
+            state.tree_visible = self.tree.scroll.get_visible();
+            if state.tree_visible {
+                state.pane = self.paned.position();
+            }
+            if document.is_some() {
+                state.last_document = document;
+            }
+        });
+        if let Err(e) = stored {
+            eprintln!("cannot save window state: {e}");
+        }
     }
 
     // ----- autosave -----
