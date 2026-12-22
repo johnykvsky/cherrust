@@ -10,6 +10,7 @@ pub use recovery::{Found, Recovery};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -152,13 +153,16 @@ pub struct Doc {
     /// Where moved nodes were, as (node, parent, index), newest last. Kept
     /// only while the document is open.
     moves: Vec<(i64, i64, usize)>,
-    /// True while the recovery file beside the document is ours.
-    has_recovery: bool,
+    /// Our recovery file. It stays locked while we use it, so that other
+    /// windows leave it alone; the lock ends with the process, however it ends.
+    recovery: Option<(PathBuf, fs::File)>,
     next_id: i64,
     stamp: Option<(SystemTime, u64)>,
     backed_up: bool,
     /// The file could not be opened for writing when last tried.
     read_only: bool,
+    /// Permissions of the file, for copies made when it is gone.
+    mode: Option<u32>,
 }
 
 fn now() -> i64 {
@@ -199,17 +203,55 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Writes an empty document to `path`, replacing any file there.
-fn create_file(path: &Path) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".new");
+/// Permissions of a file, always with write access for its owner.
+fn mode(path: &Path) -> Option<u32> {
+    let m = fs::metadata(path).ok()?;
+    Some(m.permissions().mode() & 0o777 | 0o600)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    s.into()
+}
+
+/// Lets `fill` write a new file, then puts it at `path`, replacing any file
+/// there. On failure `path` is left as it was. With `mode`, nobody else can
+/// read the file before it gets those permissions.
+fn replace_file(
+    path: &Path,
+    mode: Option<u32>,
+    fill: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let tmp = with_suffix(path, ".new");
     let _ = fs::remove_file(&tmp);
-    let db = Connection::open(&tmp)?;
+    let write = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(if mode.is_some() { 0o600 } else { 0o666 })
+            .open(&tmp)?;
+        fill(&tmp)?;
+        if let Some(mode) = mode {
+            // Some file systems have no permissions to set.
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Makes an empty file an empty document.
+fn initialise(path: &Path) -> Result<()> {
+    let db = Connection::open(path)?;
     db.execute_batch(SCHEMA)?;
     db.pragma_update(None, "application_id", APPLICATION_ID)?;
     db.pragma_update(None, "user_version", VERSION)?;
-    drop(db);
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -220,13 +262,15 @@ fn connect(path: &Path) -> Result<Connection> {
         .or_else(|_| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
     db.busy_timeout(Duration::from_secs(2))?;
     db.pragma_update(None, "foreign_keys", true)?;
+    // Overwrite deleted text; whether SQLite does so by default varies.
+    db.pragma_update(None, "secure_delete", true)?;
     Ok(db)
 }
 
 impl Doc {
     /// Creates an empty document, replacing any file at `path`.
     pub fn create(path: &Path) -> Result<Doc> {
-        create_file(path)?;
+        replace_file(path, None, initialise)?;
         Doc::open(path)
     }
 
@@ -278,11 +322,12 @@ impl Doc {
             trash: Vec::new(),
             purged: Vec::new(),
             moves: Vec::new(),
-            has_recovery: false,
+            recovery: None,
             next_id,
             stamp: stamp(path),
             backed_up: false,
             read_only,
+            mode: mode(path),
         };
         doc.link();
         Ok(doc)
@@ -730,6 +775,11 @@ impl Doc {
         stamp(&self.path) != self.stamp
     }
 
+    /// The version of the file we last read or wrote.
+    pub fn known_stamp(&self) -> Option<(SystemTime, u64)> {
+        self.stamp
+    }
+
     /// Identifies the file's current version. None when it is missing.
     pub fn disk_stamp(&self) -> Option<(SystemTime, u64)> {
         stamp(&self.path)
@@ -760,10 +810,33 @@ impl Doc {
             rotate_backups(&db, &self.path, backups)?;
             self.backed_up = true;
         }
+        self.write_changes(&mut db, false)?;
+        drop(db);
+        self.mark_saved();
+        Ok(())
+    }
+
+    /// Writes changed nodes, or `all` of them, and deletes purged ones. Nodes
+    /// that another program deleted come back if we changed them or something
+    /// below them: without its parent a note could not be written at all.
+    fn write_changes(&self, db: &mut Connection, all: bool) -> Result<()> {
         let tx = db.transaction()?;
         // A new node may be written before its new parent.
         tx.pragma_update(None, "defer_foreign_keys", true)?;
         {
+            let mut exists = tx.prepare("SELECT 1 FROM node WHERE id=?1")?;
+            // Ids to write, and whether the file lacks them.
+            let mut ids: HashMap<i64, bool> = HashMap::new();
+            for (&id, _) in self.nodes.iter().filter(|(_, n)| all || n.dirty) {
+                ids.insert(id, !exists.exists([id])?);
+            }
+            for id in ids.keys().copied().collect::<Vec<_>>() {
+                let mut up = self.nodes[&id].parent;
+                while up != ROOT && !ids.contains_key(&up) && !exists.exists([up])? {
+                    ids.insert(up, true);
+                    up = self.parent(up);
+                }
+            }
             // An upsert, because REPLACE would cascade and delete the text.
             let mut node = tx.prepare(
                 "INSERT INTO node (id, parent_id, position, name, type, tags, read_only, created, modified, deleted)
@@ -774,7 +847,8 @@ impl Doc {
             let mut body = tx.prepare(
                 "INSERT INTO body (node_id, text) VALUES (?1,?2) ON CONFLICT(node_id) DO UPDATE SET text=?2",
             )?;
-            for (id, n) in self.nodes.iter().filter(|(_, n)| n.dirty) {
+            for (id, missing) in ids {
+                let n = &self.nodes[&id];
                 node.execute(params![
                     id,
                     Some(n.parent).filter(|&p| p != ROOT),
@@ -787,8 +861,9 @@ impl Doc {
                     n.modified,
                     n.deleted,
                 ])?;
-                if n.dirty_body {
-                    body.execute(params![id, n.body.as_deref().unwrap_or("")])?;
+                // A note without a text row is empty.
+                if let Some(text) = n.body.as_deref().filter(|_| missing || n.dirty_body) {
+                    body.execute(params![id, text])?;
                 }
             }
             let mut delete = tx.prepare("DELETE FROM node WHERE id=?1")?;
@@ -797,18 +872,27 @@ impl Doc {
             }
         }
         tx.commit()?;
-        drop(db);
+        if !self.purged.is_empty() {
+            // Give the space back. The changes are safe even if this fails.
+            let _ = db.execute_batch("VACUUM");
+        }
+        Ok(())
+    }
+
+    /// Everything is in the file now.
+    fn mark_saved(&mut self) {
         for n in self.nodes.values_mut() {
             n.dirty = false;
             n.dirty_body = false;
         }
         self.purged.clear();
         self.stamp = stamp(&self.path);
+        self.mode = mode(&self.path);
         self.remove_recovery();
-        Ok(())
     }
 
     /// Writes the document, with pending changes, to a new file and switches to it.
+    /// If that fails, the document and any file at `path` stay as they were.
     /// This also works when the current file is gone: the new one is then
     /// written from memory. Returns the number of notes whose text was never
     /// read from the lost file, and which are therefore saved empty.
@@ -823,70 +907,45 @@ impl Doc {
             self.save(0, false)?;
             return Ok(0);
         }
-        let old_recovery = self.has_recovery.then(|| self.recovery_path());
+        replace_file(&path, mode(&self.path).or(self.mode), |tmp| {
+            if source {
+                copy_into(&connect(&self.path)?, tmp)?;
+            } else {
+                initialise(tmp)?;
+            }
+            self.write_changes(&mut connect(tmp)?, !source)
+        })?;
         let lost = if source {
-            snapshot(&connect(&self.path)?, &path)?;
             0
         } else {
-            create_file(&path)?;
-            self.mark_all_unsaved()
+            self.nodes.values().filter(|n| n.body.is_none()).count()
         };
         self.path = path;
-        self.stamp = stamp(&self.path);
         self.backed_up = true;
-        self.has_recovery = false;
-        self.save(0, false)?;
-        if let Some(old) = old_recovery {
-            let _ = fs::remove_file(old);
-        }
+        self.read_only = false;
+        self.mark_saved();
         Ok(lost)
     }
-
-    /// Marks every node for writing, to fill an empty file. Texts that were
-    /// never read become empty; returns how many.
-    fn mark_all_unsaved(&mut self) -> usize {
-        let mut lost = 0;
-        for n in self.nodes.values_mut() {
-            if n.body.is_none() {
-                n.body = Some(String::new());
-                lost += 1;
-            }
-            n.dirty = true;
-            n.dirty_body = true;
-        }
-        // Nothing to delete from a new file.
-        self.purged.clear();
-        lost
-    }
 }
 
-/// Copies the database to `target`, replacing it. SQLite makes the copy, so
+/// Copies the database into the empty file `target`. SQLite makes the copy, so
 /// it is consistent even if another program writes meanwhile; a plain file
-/// copy could catch half of a write. The copy is writable even when the
-/// original is not.
-fn snapshot(db: &Connection, target: &Path) -> Result<()> {
-    let mut tmp = target.as_os_str().to_owned();
-    tmp.push(".new");
-    let _ = fs::remove_file(&tmp);
-    db.backup(MAIN_DB, &tmp, rusqlite::backup::NO_PROGRESS)?;
-    fs::rename(&tmp, target)?;
-    Ok(())
+/// copy could catch half of a write.
+fn copy_into(db: &Connection, target: &Path) -> Result<()> {
+    Ok(db.backup(MAIN_DB, target, rusqlite::backup::NO_PROGRESS)?)
 }
 
-/// Keeps up to `count` older versions as `name~`, `name~~` and so on.
+/// Keeps up to `count` older versions as `name~`, `name~~` and so on, with the
+/// permissions of the document.
 fn rotate_backups(db: &Connection, path: &Path, count: u32) -> Result<()> {
     if count == 0 {
         return Ok(());
     }
-    let name = |n: u32| {
-        let mut s = path.as_os_str().to_owned();
-        s.push("~".repeat(n as usize));
-        PathBuf::from(s)
-    };
+    let name = |n: u32| with_suffix(path, &"~".repeat(n as usize));
     for n in (1..count).rev() {
         if name(n).exists() {
             fs::rename(name(n), name(n + 1))?;
         }
     }
-    snapshot(db, &name(1))
+    replace_file(&name(1), mode(path), |tmp| copy_into(db, tmp))
 }

@@ -15,13 +15,14 @@ pub(super) fn menu(recent: &gio::Menu) -> gio::Menu {
                     ("Open _Recent", "open-recent"),
                     ("_Save", "save"),
                     ("Save _As…", "save-as"),
-                    ("Auto_save On/Off", "toggle-autosave"),
-                    ("_Watch File for Changes On/Off", "toggle-watch"),
+                    ("Auto_save", "toggle-autosave"),
+                    ("_Watch File for Changes", "toggle-watch"),
                 ],
                 &[
                     ("Export _Node…", "export-node"),
                     ("Export Node and S_ubnodes…", "export-subtree"),
                     ("Export _Whole Document…", "export-all"),
+                    ("_Import Recovered Notes…", "import-recovery"),
                 ],
                 &[("Open Settings _Folder", "open-config"), ("_Quit", "quit")],
             ],
@@ -73,10 +74,7 @@ pub(super) fn menu(recent: &gio::Menu) -> gio::Menu {
         (
             "_View",
             &[
-                &[
-                    ("Show/Hide _Tree", "toggle-tree"),
-                    ("Toggle _Focus", "toggle-focus"),
-                ],
+                &[("_Tree", "toggle-tree"), ("Toggle _Focus", "toggle-focus")],
                 &[
                     ("Line _Wrap", "toggle-wrap"),
                     ("Line _Numbers", "toggle-line-numbers"),

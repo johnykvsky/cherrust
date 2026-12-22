@@ -6,11 +6,13 @@ mod find;
 mod menu;
 mod recovery;
 mod save;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod toolbar;
 mod tree;
 
-use cherrust::core::config::{self, Config, DocState, State};
+use cherrust::core::config::{self, Config, DocState};
 use cherrust::core::doc::{Doc, Error, Kind, Props, ROOT};
 use cherrust::core::export;
 use gtk::{gdk, gio, glib, prelude::*};
@@ -19,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Instant, SystemTime};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_ID: &str = "io.github.cherrust";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,11 +36,26 @@ const EDITOR_ACTIONS: &[&str] = &[
     "line-down",
 ];
 
+/// Actions that switch something on and off, shown as checks in the menu.
+const TOGGLES: &[&str] = &[
+    "toggle-autosave",
+    "toggle-watch",
+    "toggle-tree",
+    "toggle-wrap",
+    "toggle-line-numbers",
+    "toggle-toolbar",
+    "theme-auto",
+    "theme-light",
+    "theme-dark",
+    "icons-stars",
+    "icons-type",
+    "icons-none",
+];
+
 pub struct App {
     pub app: gtk::Application,
     pub window: gtk::ApplicationWindow,
     pub config: RefCell<Config>,
-    pub state: RefCell<State>,
     pub doc: RefCell<Option<Doc>>,
     pub tree: tree::Tree,
     pub editor: editor::Editor,
@@ -66,6 +83,8 @@ pub struct App {
     autosave_failed: Cell<bool>,
     /// Pending write of the recovery file.
     recovery: RefCell<Option<glib::SourceId>>,
+    /// Why the document cannot be saved, and when that was checked.
+    problem: Cell<Option<(Instant, Option<&'static str>)>>,
 }
 
 pub fn run() -> glib::ExitCode {
@@ -97,7 +116,7 @@ fn start(app: &gtk::Application, file: Option<PathBuf>) {
     let this = App::new(app);
     this.apply_settings();
     this.window.present();
-    let last = this.state.borrow().last_document.clone();
+    let last = config::load_state().last_document;
     let reopen = this.config.borrow().settings.reopen_last_document;
     match file.or_else(|| last.filter(|p| reopen && p.exists())) {
         Some(path) if path.exists() => this.open(&path),
@@ -173,7 +192,6 @@ impl App {
             app: app.clone(),
             window,
             config: RefCell::new(config),
-            state: RefCell::new(state),
             doc: RefCell::new(None),
             tree,
             editor,
@@ -194,6 +212,7 @@ impl App {
             pending: Default::default(),
             autosave_failed: Cell::new(false),
             recovery: Default::default(),
+            problem: Cell::new(None),
         });
         this.install_actions();
         let open_recent = gio::SimpleAction::new("open-recent", Some(glib::VariantTy::STRING));
@@ -205,16 +224,14 @@ impl App {
             ) else {
                 return;
             };
-            app.leave_document(move |app| {
-                if path.exists() {
-                    app.open(&path);
-                } else {
-                    app.error(
-                        "Cannot open the document",
-                        format!("{} no longer exists", path.display()),
-                    );
-                }
-            });
+            if path.exists() {
+                app.leave_document(move |app| app.open(&path));
+            } else {
+                app.error(
+                    "Cannot open the document",
+                    format!("{} no longer exists", path.display()),
+                );
+            }
         });
         this.window.add_action(&open_recent);
         this.fill_recent();
@@ -223,6 +240,12 @@ impl App {
             let on = app_ref.config.borrow().settings.autosave;
             if button.is_active() != on {
                 app_ref.run_action("toggle-autosave");
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.tree.scroll.connect_visible_notify(move |_| {
+            if let Some(app) = weak.upgrade() {
+                app.show_toggles();
             }
         });
         tree::connect(&this);
@@ -290,10 +313,10 @@ impl App {
 
         for (action, _) in config::SHORTCUTS {
             if !EDITOR_ACTIONS.contains(action) {
-                let key = s.shortcut(action);
-                let keys: &[&str] = if key.is_empty() { &[] } else { &[key] };
+                let keys = s.accelerators(action);
+                let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
                 self.app
-                    .set_accels_for_action(&format!("win.{action}"), keys);
+                    .set_accels_for_action(&format!("win.{action}"), &keys);
             }
         }
         self.editor.set_shortcuts(s, EDITOR_ACTIONS);
@@ -305,6 +328,37 @@ impl App {
             self.cancel_autosave();
         }
         self.watch(s.watch_file);
+        self.show_toggles();
+    }
+
+    /// Updates the checks in the menu.
+    fn show_toggles(&self) {
+        // While settings are being changed: they are applied afterwards.
+        let Ok(config) = self.config.try_borrow() else {
+            return;
+        };
+        let s = &config.settings;
+        for name in TOGGLES {
+            let on = match *name {
+                "toggle-autosave" => s.autosave,
+                "toggle-watch" => s.watch_file,
+                "toggle-tree" => self.tree.scroll.get_visible(),
+                "toggle-wrap" => s.line_wrap,
+                "toggle-line-numbers" => s.line_numbers,
+                "toggle-toolbar" => s.toolbar,
+                "theme-auto" => s.theme == "auto",
+                "theme-light" => s.theme == "light",
+                "theme-dark" => s.theme == "dark",
+                "icons-stars" => s.tree_icons == config::TreeIcons::Stars,
+                "icons-type" => s.tree_icons == config::TreeIcons::Type,
+                "icons-none" => s.tree_icons == config::TreeIcons::None,
+                _ => unreachable!("toggle {name}"),
+            };
+            let action = self.window.lookup_action(name);
+            if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+                action.set_state(&on.to_variant());
+            }
+        }
     }
 
     /// Starts or stops listening to the desktop's light or dark preference,
@@ -391,14 +445,28 @@ impl App {
     fn create(self: &Rc<Self>, path: &Path) {
         match Doc::create(path) {
             Ok(doc) => self.set_doc(doc),
-            Err(e) => self.error("Cannot create the document", e),
+            Err(e) => {
+                self.keep_protected();
+                self.error("Cannot create the document", e);
+            }
+        }
+    }
+
+    /// The document stays open after all: if its changes were given up to
+    /// open another one, protect them again.
+    fn keep_protected(self: &Rc<Self>) {
+        if self.is_dirty() {
+            self.schedule_recovery();
         }
     }
 
     pub fn open(self: &Rc<Self>, path: &Path) {
         match Doc::open(path) {
             Ok(doc) => self.set_doc(doc),
-            Err(e) => self.error("Cannot open the document", e),
+            Err(e) => {
+                self.keep_protected();
+                self.error("Cannot open the document", e);
+            }
         }
     }
 
@@ -549,17 +617,12 @@ impl App {
         self.cancel_recovery();
         self.remember_document();
         let path = doc.path().to_path_buf();
-        let (expanded, selected) = {
-            let mut state = self.state.borrow_mut();
-            state.last_document = Some(path.clone());
-            let saved = state.documents.get(&path.display().to_string());
-            (
-                saved
-                    .map(|d| d.expanded.iter().copied().collect::<HashSet<_>>())
-                    .unwrap_or_default(),
-                saved.map_or(ROOT, |d| d.selected),
-            )
-        };
+        let saved = config::load_state()
+            .documents
+            .remove(&path.display().to_string())
+            .unwrap_or_default();
+        let expanded: HashSet<i64> = saved.expanded.into_iter().collect();
+        let selected = saved.selected;
         self.note_recent(&path);
         self.ignored.set(None);
         self.editor.reset();
@@ -586,10 +649,20 @@ impl App {
             .filter(|&id| doc.exists(id))
             .collect();
         let selected = self.editor.node().unwrap_or(ROOT);
-        self.state
-            .borrow_mut()
-            .documents
-            .insert(path.display().to_string(), DocState { expanded, selected });
+        let used = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let entry = DocState {
+            expanded,
+            selected,
+            used,
+        };
+        let stored = config::update_state(|state| {
+            state.documents.insert(path.display().to_string(), entry);
+        });
+        if let Err(e) = stored {
+            eprintln!("cannot save the state of the document: {e}");
+        }
     }
 
     /// Copies edited text from the editor into the document.
@@ -604,6 +677,7 @@ impl App {
     // ----- display -----
 
     pub fn update_title(&self) {
+        self.problem.set(None);
         let doc = self.doc.borrow();
         let mark = if self.editor.is_modified() || doc.as_ref().is_some_and(Doc::is_dirty) {
             "*"
@@ -675,7 +749,11 @@ impl App {
 
     fn install_actions(self: &Rc<Self>) {
         for (name, _) in config::SHORTCUTS {
-            let action = gio::SimpleAction::new(name, None);
+            let action = if TOGGLES.contains(name) {
+                gio::SimpleAction::new_stateful(name, None, &false.to_variant())
+            } else {
+                gio::SimpleAction::new(name, None)
+            };
             let app = self.clone();
             let name = *name;
             action.connect_activate(move |_, _| app.run_action(name));
@@ -775,20 +853,24 @@ impl App {
 
     fn run_action(self: &Rc<Self>, name: &str) {
         match name {
-            "new" => self.leave_document(|app| {
-                let app2 = app.clone();
-                dialogs::save_file(&app.window, None, "notes.crb", move |path| {
-                    app2.create(&path)
+            // The file is chosen first: cancelling that must not cost anything.
+            "new" => {
+                let app = self.clone();
+                dialogs::save_file(&self.window, None, "notes.crb", move |path| {
+                    app.leave_document(move |app| app.create(&path));
                 });
-            }),
-            "open" => self.leave_document(|app| {
-                let app2 = app.clone();
-                dialogs::open_file(&app.window, move |path| app2.open(&path));
-            }),
+            }
+            "open" => {
+                let app = self.clone();
+                dialogs::open_file(&self.window, move |path| {
+                    app.leave_document(move |app| app.open(&path));
+                });
+            }
             "save" => self.save_then(|_| {}),
             "save-as" => self.save_as_then(false, Rc::new(|_| {})),
             "quit" => self.quit(),
             "export-node" | "export-subtree" | "export-all" => self.export(name),
+            "import-recovery" => self.choose_recovery(),
             "clear-recent" => {
                 if let Err(e) = config::clear_recent() {
                     self.error("Cannot clear the list", e);
@@ -828,7 +910,10 @@ impl App {
             "find-next" => self.find.step(self, true),
             "find-previous" => self.find.step(self, false),
             "find-names" | "jump" => dialogs::jump(self),
-            "toggle-tree" => self.tree.scroll.set_visible(!self.tree.scroll.is_visible()),
+            "toggle-tree" => self
+                .tree
+                .scroll
+                .set_visible(!self.tree.scroll.get_visible()),
             "toggle-focus" => {
                 if self.editor.view.has_focus() {
                     self.tree.scroll.set_visible(true);

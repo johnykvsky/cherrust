@@ -475,3 +475,26 @@ pub fn connect(app: &Rc<App>) {
     });
     find.root.add_controller(keys);
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// Replaces every match, as the button does.
+    pub fn replace_all(app: &Rc<App>, find: &str, with: &str, regex: bool) {
+        app.find.regex.set_active(regex);
+        app.find.open(app, true);
+        app.find.entry.set_text(find);
+        app.find.replace_entry.set_text(with);
+        app.find.replace(app, true);
+    }
+
+    #[test]
+    fn spans_count_characters() {
+        // "ż" has two bytes, "€" three.
+        assert_eq!(
+            char_spans("żab€ab", &[(2, 4), (7, 9)]),
+            [(2, 1, 3), (7, 4, 6)]
+        );
+    }
+}

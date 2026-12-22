@@ -72,16 +72,19 @@ pub fn tree(doc: &Doc, root: i64, parent: &Path) -> Result<(PathBuf, usize)> {
             let stem = file_stem(doc.name(id));
             let ext = extension(doc.get(id).map(|p| p.kind).unwrap_or_default());
             let children = doc.children(id).to_vec();
-            // Both the file and the folder name must be free.
+            // Both the file and the folder name must be free, also on disks that
+            // take "Note" and "note" for the same name.
             let (mut unique, mut n) = (stem.clone(), 2);
-            while used.contains(&unique) || used.contains(&format!("{unique}.{ext}")) {
+            while used.contains(&unique.to_lowercase())
+                || used.contains(&format!("{unique}.{ext}").to_lowercase())
+            {
                 unique = format!("{stem} ({n})");
                 n += 1;
             }
             let file = format!("{unique}.{ext}");
             fs::File::create_new(dir.join(&file))?.write_all(doc.read_body(id)?.as_bytes())?;
-            used.insert(file);
-            used.insert(unique.clone());
+            used.insert(file.to_lowercase());
+            used.insert(unique.to_lowercase());
             count += 1;
             if !children.is_empty() {
                 let sub = dir.join(&unique);

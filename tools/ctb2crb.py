@@ -250,7 +250,10 @@ def main():
     try:
         if temporary.exists():
             temporary.unlink()
+        # As private as the original, from the start.
+        os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         count, report = convert(source, temporary)
+        os.chmod(temporary, source.stat().st_mode & 0o777 | 0o600)
         os.replace(temporary, target)
     except (sqlite3.Error, OSError, ValueError) as error:
         if temporary.exists():

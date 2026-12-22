@@ -1,0 +1,29 @@
+name: macOS
+
+# Only on demand: Actions tab → macOS → Run workflow, or `gh workflow run macos.yml`.
+# Linux runs on every push and pull request, see ci.yml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install libraries
+        run: brew install pkgconf gtk4 gtksourceview5
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # SQLite comes with macOS.
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --locked

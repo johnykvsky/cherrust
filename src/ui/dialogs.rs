@@ -95,6 +95,32 @@ pub fn open_file(parent: &gtk::ApplicationWindow, then: impl FnOnce(PathBuf) + '
     });
 }
 
+/// Asks for a recovery file that was set aside.
+pub fn open_recovery(
+    parent: &gtk::ApplicationWindow,
+    folder: Option<&Path>,
+    then: impl FnOnce(PathBuf) + 'static,
+) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("Recovered changes (*.recovery-old)"));
+    filter.add_pattern("*.recovery-old*");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    let dialog = gtk::FileDialog::builder()
+        .title("Import recovered notes")
+        .filters(&filters)
+        .modal(true)
+        .build();
+    if let Some(folder) = folder {
+        dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+    }
+    dialog.open(Some(parent), gio::Cancellable::NONE, move |file| {
+        if let Some(path) = file.ok().and_then(|f| f.path()) {
+            then(path);
+        }
+    });
+}
+
 pub fn save_file(
     parent: &gtk::ApplicationWindow,
     folder: Option<&Path>,

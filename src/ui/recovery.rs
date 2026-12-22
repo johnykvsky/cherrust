@@ -3,6 +3,7 @@
 use super::{App, dialogs};
 use cherrust::core::doc::{Doc, Found, ROOT, Recovery};
 use gtk4::glib;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -48,14 +49,26 @@ impl App {
         };
         match found {
             Found::Nothing => {}
-            Found::Unusable(kept) => dialogs::message(
-                &self.window,
-                "Unsaved changes could not be restored",
-                &format!(
-                    "The document has changed since they were made. They are kept in {}",
+            Found::Unusable(kept) => {
+                let detail = format!(
+                    "The document has changed since they were made. You can add their texts as new \
+                     notes, now or later with File → Import Recovered Notes. They are kept in {}",
                     kept.display()
-                ),
-            ),
+                );
+                let app = self.clone();
+                dialogs::ask(
+                    &self.window,
+                    "Unsaved changes could not be restored",
+                    &detail,
+                    &["Later", "Add as New Notes"],
+                    move |answer| {
+                        if answer == 1 {
+                            app.import_recovery(&kept);
+                        }
+                        app.offer_recovery();
+                    },
+                );
+            }
             Found::Changes(changes) => {
                 let app = self.clone();
                 dialogs::choose(
@@ -66,15 +79,46 @@ impl App {
                     0,
                     move |answer| {
                         if answer == 1 {
-                            if let Some(doc) = app.doc.borrow_mut().as_mut() {
-                                doc.delete_recovery();
-                            }
+                            changes.discard();
+                            // Another window may have left changes too.
+                            app.offer_recovery();
                         } else {
-                            app.restore(changes.clone());
+                            app.restore(changes);
                         }
                     },
                 );
             }
+        }
+    }
+
+    /// Asks for a recovery file that was set aside, and imports it.
+    pub(super) fn choose_recovery(self: &Rc<Self>) {
+        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else {
+            return;
+        };
+        let app = self.clone();
+        dialogs::open_recovery(&self.window, path.parent(), move |file| {
+            app.import_recovery(&file)
+        });
+    }
+
+    /// Adds the texts of a recovery file as new notes.
+    pub(super) fn import_recovery(self: &Rc<Self>, file: &Path) {
+        self.sync();
+        match self.with_doc_mut(|d| d.import_recovery(file)) {
+            Some(Ok(0)) => dialogs::message(
+                &self.window,
+                "Nothing to import",
+                "The file has no changed texts, only changes to the tree.",
+            ),
+            Some(Ok(_)) => {
+                let added = self.with_doc(|d| d.children(ROOT).last().copied());
+                self.tree.refresh(self, added.flatten());
+                self.changed();
+                self.update_title();
+            }
+            Some(Err(e)) => self.error("Cannot import the recovered notes", e),
+            None => {}
         }
     }
 

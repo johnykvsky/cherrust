@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Changes to a note can be saved when another program has deleted the note above it for good. The
+  deleted note comes back; before, neither Overwrite nor Save As worked.
+- A failed Save As leaves the document and the target file as they were.
+- Backups, Save As and converted CherryTree documents get the permissions of the original. A
+  private document no longer has backups that others can read.
+- Two windows with the same document no longer overwrite each other's crash recovery file.
+- Recovered changes that no longer fit the document do not replace earlier ones.
+- Cancelling the file dialog of New or Open no longer costs the crash recovery of your changes: the
+  file is chosen first.
+- Export works with notes whose names differ only in upper and lower case on disks that ignore it.
+- Enter in a list is left to the input method while it composes text.
+- Several windows no longer overwrite each other's remembered notes.
+
+### Added
+- File → Import Recovered Notes adds the texts of changes that could not be restored as new notes.
+- The menu shows which options are on.
+- Ctrl+= and the keypad zoom, too.
+- `make packages` lists newer versions of the dependencies.
+
+### Changed
+- Emptying the trash erases the texts from the file at the next save, and makes the file smaller.
+- Themes may leave colours out; they come from the built-in theme.
+- Expanded and selected notes are remembered for the 100 most recently used documents.
+- The status bar checks the file at most every two seconds while the cursor moves.
+- Needs Rust 1.92.
+
 ## 0.0.3
 
 ### Fixed

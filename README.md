@@ -47,7 +47,7 @@ cherrust's own storage and search on the same 60 MB document (`make bench`): loa
 
 ## Build and install
 
-Needs Rust 1.88 or newer, GTK 4.12+, GtkSourceView 5 and SQLite. Developed and tested on
+Needs Rust 1.92 or newer, GTK 4.12+, GtkSourceView 5 and SQLite. Developed and tested on
 Manjaro only; the package names for other distributions are a guide.
 
 ```sh
@@ -76,13 +76,16 @@ make                        # list all targets
 - Find in all notes: Ctrl+Shift+F.
 - Take back a move with Ctrl+Z while the tree has focus, or Tree → Undo Move.
 - With autosave off, unsaved changes are noted in `notes.crb.recovery` within a few seconds.
-  If the app stops before you save, it offers to restore them the next time.
+  If the app stops before you save, it offers to restore them the next time. If the document has
+  changed since, they are kept in `notes.crb.recovery-old`, and File → Import Recovered Notes adds
+  their texts as new notes.
 - Enter continues `- `, `1. ` and `- [ ] ` lists in text and markdown notes. Enter on an empty
   item ends the list, Shift+Enter is a plain newline.
 - Esc closes the app, saving first (or asking, with autosave off). If the find bar, a menu or a
   dialog is open, Esc closes that instead.
 - Before the first write after opening, the previous version is copied to `notes.crb~`.
-- Deleted notes stay in the trash until it is emptied.
+- Deleted notes stay in the trash until it is emptied. That erases their text from the file at the
+  next save; backups still have it.
 
 ## Settings
 | Path | Content |

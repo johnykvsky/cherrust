@@ -11,7 +11,7 @@
 *.json.new
 # Unsaved changes kept for crash recovery
 *.recovery
-*.recovery-old
+*.recovery-old*
 *.recovery.new
 # Backups (notes.crb~, notes.crb~~) and editor leftovers
 *~

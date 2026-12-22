@@ -284,9 +284,187 @@ fn recovery_for_another_version_is_set_aside() {
         "another document's save leaves it"
     );
 
-    let d = Doc::open(&path).unwrap();
-    assert!(matches!(d.find_recovery(), Found::Unusable(p) if p == kept));
+    let mut now = Doc::open(&path).unwrap();
+    assert!(
+        matches!(now.find_recovery(), Found::Nothing),
+        "the other window still uses it"
+    );
+    drop(d);
+    assert!(matches!(now.find_recovery(), Found::Unusable(p) if p == kept));
+    assert!(matches!(now.find_recovery(), Found::Nothing));
+
+    // A second one does not replace the first.
+    let second = tmp("stale.crb.recovery-old-2");
+    let mut d = Doc::open(&path).unwrap();
+    let a = d.add_child(ROOT, "again", Kind::Markdown);
+    d.set_body(a, "lost text".into());
+    d.write_recovery().unwrap();
+    drop(d);
+    now.add_child(ROOT, "more", Kind::Text);
+    now.save(0, false).unwrap();
+    assert!(matches!(now.find_recovery(), Found::Unusable(p) if p == second));
+    assert!(fs::read_to_string(&kept).unwrap().contains("mine"));
+
+    // Its texts can be added as new notes.
+    assert_eq!(now.import_recovery(&second).unwrap(), 1);
+    let parent = *now.children(ROOT).last().unwrap();
+    let note = now.children(parent)[0];
+    assert_eq!(now.name(note), "again");
+    assert_eq!(now.body(note).unwrap(), "lost text");
+}
+
+#[test]
+fn each_window_has_its_own_recovery_file() {
+    let path = tmp("windows.crb");
+    let (first, second) = (tmp("windows.crb.recovery"), tmp("windows.crb.2.recovery"));
+    let mut d = Doc::create(&path).unwrap();
+    d.add_child(ROOT, "a", Kind::Text);
+    d.save(0, false).unwrap();
+
+    let mut one = Doc::open(&path).unwrap();
+    let mut two = Doc::open(&path).unwrap();
+    one.add_child(ROOT, "one", Kind::Text);
+    two.add_child(ROOT, "two", Kind::Text);
+    for _ in 0..2 {
+        one.write_recovery().unwrap();
+        two.write_recovery().unwrap();
+    }
+    assert!(fs::read_to_string(&first).unwrap().contains("one"));
+    assert!(fs::read_to_string(&second).unwrap().contains("two"));
     assert!(matches!(d.find_recovery(), Found::Nothing));
+
+    // One closes, the other crashes.
+    one.remove_recovery();
+    assert!(!first.exists() && second.exists());
+    drop(two);
+    let Found::Changes(changes) = d.find_recovery() else {
+        panic!("no recovery")
+    };
+    assert!(
+        matches!(one.find_recovery(), Found::Nothing),
+        "offered in one window only"
+    );
+    changes.discard();
+    assert!(!second.exists());
+}
+
+#[test]
+fn notes_whose_parent_was_deleted_elsewhere_can_be_saved() {
+    let path = tmp("orphan.crb");
+    let mut d = Doc::create(&path).unwrap();
+    let top = d.add_child(ROOT, "top", Kind::Text);
+    let parent = d.add_child(top, "parent", Kind::Text);
+    let child = d.add_child(parent, "child", Kind::Text);
+    let renamed = d.add_child(parent, "old name", Kind::Text);
+    d.set_body(parent, "parent text".into());
+    d.set_body(renamed, "kept text".into());
+    d.save(0, false).unwrap();
+
+    for (n, save_as) in [false, true].into_iter().enumerate() {
+        let path = {
+            let copy = tmp(&format!("orphan-{n}.crb"));
+            fs::copy(&path, &copy).unwrap();
+            copy
+        };
+        let mut d = Doc::open(&path).unwrap();
+        d.body(parent).unwrap();
+        d.body(renamed).unwrap();
+        let mut other = Doc::open(&path).unwrap();
+        other.delete(top);
+        other.empty_trash();
+        other.save(0, false).unwrap();
+
+        d.set_body(child, "mine".into());
+        let mut props = d.get(renamed).unwrap().clone();
+        props.name = "new name".into();
+        d.set_props(renamed, props);
+        let saved = if save_as {
+            let target = tmp("orphan-copy.crb");
+            d.save_as(&target).unwrap();
+            target
+        } else {
+            d.save(0, true).unwrap();
+            path
+        };
+        let mut d = Doc::open(&saved).unwrap();
+        assert_eq!(d.walk(), [top, parent, child, renamed]);
+        assert_eq!(d.body(child).unwrap(), "mine");
+        assert_eq!(d.body(parent).unwrap(), "parent text");
+        assert_eq!(d.body(renamed).unwrap(), "kept text");
+        assert_eq!(d.name(renamed), "new name");
+    }
+}
+
+#[test]
+fn a_failed_save_as_changes_nothing() {
+    let path = tmp("stay.crb");
+    let mut d = Doc::create(&path).unwrap();
+    d.add_child(ROOT, "a", Kind::Text);
+    // A folder cannot be replaced by a file.
+    let target = tmp("stay-folder.crb");
+    let _ = fs::create_dir(&target);
+    assert!(d.save_as(&target).is_err());
+    assert_eq!(d.path(), path);
+    assert!(d.is_dirty());
+    assert!(!tmp("stay-folder.crb.new").exists());
+    d.save(0, false).unwrap();
+}
+
+#[test]
+fn copies_are_as_private_as_the_document() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let path = tmp("private.crb");
+    let mut d = Doc::create(&path).unwrap();
+    d.add_child(ROOT, "a", Kind::Text);
+    d.save(0, false).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut d = Doc::open(&path).unwrap();
+    d.add_child(ROOT, "b", Kind::Text);
+    d.save(1, false).unwrap();
+    assert_eq!(mode(&PathBuf::from(format!("{}~", path.display()))), 0o600);
+    let copy = tmp("private-copy.crb");
+    d.save_as(&copy).unwrap();
+    assert_eq!(mode(&copy), 0o600);
+    // Also when the original is gone.
+    fs::remove_file(&copy).unwrap();
+    let rescued = tmp("private-rescued.crb");
+    d.save_as(&rescued).unwrap();
+    assert_eq!(mode(&rescued), 0o600);
+}
+
+#[test]
+fn emptying_the_trash_erases_the_text_and_frees_the_space() {
+    let path = tmp("erase.crb");
+    let mut d = Doc::create(&path).unwrap();
+    let a = d.add_child(ROOT, "a", Kind::Text);
+    d.add_child(ROOT, "b", Kind::Text);
+    d.set_body(a, "TOPSECRET ".repeat(50_000));
+    d.save(0, false).unwrap();
+    let before = fs::metadata(&path).unwrap().len();
+    d.delete(a);
+    d.empty_trash();
+    d.save(0, false).unwrap();
+    let file = fs::read(&path).unwrap();
+    assert!((file.len() as u64) < before / 10);
+    assert!(!file.windows(9).any(|w| w == b"TOPSECRET"));
+    assert!(!d.changed_on_disk());
+    assert_eq!(Doc::open(&path).unwrap().len(), 1);
+}
+
+#[test]
+fn export_does_not_rely_on_upper_and_lower_case() {
+    let path = tmp("case.crb");
+    let mut d = Doc::create(&path).unwrap();
+    let out = tmp("case-out");
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir(&out).unwrap();
+    d.add_child(ROOT, "Note", Kind::Text);
+    d.add_child(ROOT, "note", Kind::Text);
+    let (folder, _) = export::tree(&d, ROOT, &out).unwrap();
+    assert!(folder.join("Note.txt").is_file());
+    assert!(folder.join("note (2).txt").is_file());
 }
 
 #[test]

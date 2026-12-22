@@ -32,6 +32,8 @@ pub struct Editor {
     continue_lists: Cell<bool>,
     /// False for JSON nodes.
     lists_apply: Cell<bool>,
+    /// An input method is composing text, and Enter belongs to it.
+    composing: Cell<bool>,
     shortcuts: RefCell<Option<gtk::ShortcutController>>,
     app: Rc<RefCell<Weak<App>>>,
 }
@@ -65,6 +67,7 @@ impl Editor {
             highlight_line: Cell::new(true),
             continue_lists: Cell::new(true),
             lists_apply: Cell::new(true),
+            composing: Cell::new(false),
             shortcuts: Default::default(),
             app: Default::default(),
         }
@@ -110,8 +113,12 @@ impl Editor {
     }
 
     /// Handles Enter on a list line. False leaves it to the text view.
-    fn enter_in_list(&self) -> bool {
-        if !self.continue_lists.get() || !self.lists_apply.get() || !self.view.is_editable() {
+    pub(super) fn enter_in_list(&self) -> bool {
+        if self.composing.get()
+            || !self.continue_lists.get()
+            || !self.lists_apply.get()
+            || !self.view.is_editable()
+        {
             return false;
         }
         let buffer = self.view.buffer();
@@ -386,6 +393,12 @@ impl Editor {
 
 pub fn connect(app: &Rc<App>) {
     app.editor.app.replace(Rc::downgrade(app));
+    let weak = Rc::downgrade(app);
+    app.editor.view.connect_preedit_changed(move |_, text| {
+        if let Some(app) = weak.upgrade() {
+            app.editor.composing.set(!text.is_empty());
+        }
+    });
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(app);

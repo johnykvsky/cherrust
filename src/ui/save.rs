@@ -137,7 +137,6 @@ impl App {
                 Ok((lost, saved)) => {
                     app.editor.set_saved();
                     app.note_recent(&saved);
-                    app.state.borrow_mut().last_document = Some(saved);
                     app.update_title();
                     if lost == 0 {
                         return then(&app);
@@ -191,19 +190,22 @@ impl App {
     pub(super) fn quit(self: &Rc<Self>) {
         self.leave_document(|app| {
             app.remember_document();
-            {
-                let mut state = app.state.borrow_mut();
+            let document = app.with_doc(|d| d.path().to_path_buf());
+            let stored = config::update_state(|state| {
                 state.maximized = app.window.is_maximized();
                 if !state.maximized {
                     (state.width, state.height) = app.window.default_size();
                 }
-                state.tree_visible = app.tree.scroll.is_visible();
+                state.tree_visible = app.tree.scroll.get_visible();
                 if state.tree_visible {
                     state.pane = app.paned.position();
                 }
-                if let Err(e) = config::save_state(&state) {
-                    eprintln!("cannot save window state: {e}");
+                if document.is_some() {
+                    state.last_document = document;
                 }
+            });
+            if let Err(e) = stored {
+                eprintln!("cannot save window state: {e}");
             }
             app.closing.set(true);
             app.window.close();
@@ -281,19 +283,30 @@ impl App {
     }
 
     /// For the status bar: why changes are not being saved, if they cannot be.
+    /// Asked on every cursor move, so the file is checked at most every two
+    /// seconds, and after `update_title`.
     pub(super) fn save_problem(&self) -> Option<&'static str> {
-        self.with_doc(|d: &Doc| {
-            if d.disk_stamp().is_none() {
-                Some("file missing")
-            } else if d.changed_on_disk() {
-                Some("file changed on disk")
-            } else if d.is_read_only() {
-                Some("read only file")
-            } else {
-                None
-            }
-        })
-        .flatten()
+        if let Some((when, problem)) = self.problem.get()
+            && when.elapsed() < Duration::from_secs(2)
+        {
+            return problem;
+        }
+        let problem = self
+            .with_doc(|d: &Doc| {
+                let now = d.disk_stamp();
+                if now.is_none() {
+                    Some("file missing")
+                } else if now != d.known_stamp() {
+                    Some("file changed on disk")
+                } else if d.is_read_only() {
+                    Some("read only file")
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        self.problem.set(Some((Instant::now(), problem)));
+        problem
     }
 }
 

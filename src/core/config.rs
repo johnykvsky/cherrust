@@ -66,6 +66,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("export-node", ""),
     ("export-subtree", ""),
     ("export-all", ""),
+    ("import-recovery", ""),
     ("clear-recent", ""),
     ("quit", "<Control>q"),
     ("undo", "<Control>z"),
@@ -156,6 +157,34 @@ impl Settings {
                 .map_or("", |(_, k)| k),
         }
     }
+
+    /// The key of an action, and the other keys that people expect to do the
+    /// same: on many keyboards plus is Shift and "=", and there is the keypad.
+    /// A key that another action uses is left to that action.
+    pub fn accelerators(&self, action: &str) -> Vec<String> {
+        let key = self.shortcut(action);
+        if key.is_empty() {
+            return Vec::new();
+        }
+        let split = key.rfind('>').map_or(0, |i| i + 1);
+        let (modifiers, name) = key.split_at(split);
+        let others: &[&str] = match name {
+            _ if modifiers.is_empty() => &[],
+            "plus" => &["equal", "KP_Add"],
+            "minus" => &["KP_Subtract"],
+            "0" => &["KP_0"],
+            _ => &[],
+        };
+        let used = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .any(|(a, _)| self.shortcut(a).eq_ignore_ascii_case(key))
+        };
+        let others = others.iter().map(|o| format!("{modifiers}{o}"));
+        std::iter::once(key.to_string())
+            .chain(others.filter(|k| !used(k)))
+            .collect()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -185,6 +214,8 @@ pub const DARK: &str = include_str!("../../themes/dark.json");
 pub struct DocState {
     pub expanded: Vec<i64>,
     pub selected: i64,
+    /// When it was last closed, in seconds.
+    pub used: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -302,19 +333,45 @@ impl Config {
         }
         .to_string();
         let path = config_dir().join("themes").join(format!("{name}.json"));
-        match read::<Theme>(&path) {
+        let builtin = if name == "dark" { DARK } else { LIGHT };
+        let found = read::<serde_json::Value>(&path).and_then(|found| {
+            found
+                .map(|t| complete(t, builtin))
+                .transpose()
+                .map_err(|e| format!("{}: {e}", path.display()))
+        });
+        match found {
             Ok(Some(t)) => return t,
             Ok(None) => self
                 .problems
                 .push(format!("{}: theme not found", path.display())),
             Err(e) => self.problems.push(e),
         }
-        let fallback = if name == "dark" { DARK } else { LIGHT };
-        serde_json::from_str(fallback).expect("built-in theme")
+        serde_json::from_str(builtin).expect("built-in theme")
     }
 }
 
+/// Fills in what a theme file leaves out, so that files made for an older
+/// version keep working. A theme that says whether it is dark gets the rest
+/// from the built-in theme of that kind.
+fn complete(theme: serde_json::Value, builtin: &str) -> serde_json::Result<Theme> {
+    let builtin = match theme.get("dark").and_then(|d| d.as_bool()) {
+        Some(true) => DARK,
+        Some(false) => LIGHT,
+        None => builtin,
+    };
+    let mut full: serde_json::Value = serde_json::from_str(builtin)?;
+    match (full.as_object_mut(), theme) {
+        (Some(full), serde_json::Value::Object(given)) => full.extend(given),
+        // Not a theme at all: let the conversion say so.
+        (_, other) => full = other,
+    }
+    serde_json::from_value(full)
+}
+
 const RECENT_MAX: usize = 10;
+/// Documents whose expanded and selected notes are remembered.
+const DOCUMENTS_MAX: usize = 100;
 
 /// Recently opened documents, newest first. Kept in its own file and read
 /// each time, so that several windows do not overwrite each other's entries.
@@ -344,8 +401,24 @@ pub fn load_state() -> State {
         .unwrap_or_default()
 }
 
-pub fn save_state(state: &State) -> std::io::Result<()> {
-    write(&state_dir().join("state.json"), state)
+/// Changes the stored state. It is read again first, so that several windows
+/// do not undo each other's changes. Only the most recently used documents
+/// are remembered.
+pub fn update_state(change: impl FnOnce(&mut State)) -> std::io::Result<()> {
+    let mut state = load_state();
+    change(&mut state);
+    limit_documents(&mut state);
+    write(&state_dir().join("state.json"), &state)
+}
+
+fn limit_documents(state: &mut State) {
+    while state.documents.len() > DOCUMENTS_MAX {
+        let oldest = state.documents.iter().min_by_key(|(_, d)| d.used);
+        let Some(path) = oldest.map(|(path, _)| path.clone()) else {
+            return;
+        };
+        state.documents.remove(&path);
+    }
 }
 
 #[cfg(test)]
@@ -362,5 +435,47 @@ mod tests {
             json.contains(r#""tree_icons":"stars""#),
             "the file format is unchanged"
         );
+    }
+    #[test]
+    fn themes_may_leave_colours_out() {
+        let theme = |json: &str| complete(serde_json::from_str(json).unwrap(), LIGHT);
+        let dark: Theme = serde_json::from_str(DARK).unwrap();
+        let t = theme(r##"{"dark": true, "tree_bg": "#123456"}"##).unwrap();
+        assert_eq!(t.tree_bg, "#123456");
+        assert_eq!(t.editor_bg, dark.editor_bg);
+        assert!(!theme("{}").unwrap().dark);
+        assert!(theme("[]").is_err());
+        assert!(theme(r#"{"tree_bg": 5}"#).is_err());
+    }
+
+    #[test]
+    fn zoom_has_the_usual_other_keys() {
+        let mut s = Settings::default();
+        assert_eq!(
+            s.accelerators("zoom-in"),
+            ["<Control>plus", "<Control>equal", "<Control>KP_Add"]
+        );
+        assert_eq!(s.accelerators("save"), ["<Control>s"]);
+        assert!(s.accelerators("about").is_empty());
+        s.shortcuts.insert("jump".into(), "<Control>equal".into());
+        assert_eq!(
+            s.accelerators("zoom-in"),
+            ["<Control>plus", "<Control>KP_Add"]
+        );
+    }
+
+    #[test]
+    fn only_recent_documents_are_remembered() {
+        let mut state = State::default();
+        for used in 0..=DOCUMENTS_MAX as u64 {
+            let d = DocState {
+                used,
+                ..Default::default()
+            };
+            state.documents.insert(format!("{used}"), d);
+        }
+        limit_documents(&mut state);
+        assert_eq!(state.documents.len(), DOCUMENTS_MAX);
+        assert!(!state.documents.contains_key("0"));
     }
 }
