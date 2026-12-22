@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.4
 
 ### Fixed
 - Changes to a note can be saved when another program has deleted the note above it for good. The
