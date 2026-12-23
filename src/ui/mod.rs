@@ -1,513 +1,278 @@
-//! Main window and actions.
+//! The main window and what it shows.
 
+mod actions;
 mod dialogs;
+mod edit;
 mod editor;
+mod files;
 mod find;
-mod menu;
+mod keys;
 mod recovery;
 mod save;
 #[cfg(test)]
 mod tests;
 mod theme;
-mod toolbar;
 mod tray;
 mod tree;
+mod window;
 
 use cherrust::core::config::{self, Config, DocState};
-use cherrust::core::doc::{Doc, Error, Kind, Props, ROOT};
-use cherrust::core::export;
-use gtk::{gdk, gio, glib, prelude::*};
-use gtk4 as gtk;
-use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use cherrust::core::doc::{Doc, Error, Kind, Props, ROOT, Recovery};
+use dialogs::{Answer, Dialog};
+use editor::Editor;
+use eframe::egui::{self, Context, Popup, ViewportBuilder, ViewportCommand};
+use files::Picker;
+use find::Find;
+use keys::Combo;
+use save::Then;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use theme::Colors;
+use tree::Tree;
 
-pub const APP_ID: &str = "io.github.cherrust";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Also the name of the .desktop file, so that desktops find the icon.
+const APP_ID: &str = "io.github.cherrust";
+const ICON: &[u8] = include_bytes!("../../data/io.github.cherrust.png");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Actions that only apply while the editor has focus.
-const EDITOR_ACTIONS: &[&str] = &[
-    "undo",
-    "redo",
-    "delete-line",
-    "duplicate-line",
-    "line-up",
-    "line-down",
-];
+const CHECK_EVERY: Duration = Duration::from_secs(2);
+/// The cursor stops blinking after this long without input, as in GTK.
+const BLINK_FOR: Duration = Duration::from_secs(10);
 
-/// Actions that switch something on and off, shown as checks in the menu.
-const TOGGLES: &[&str] = &[
-    "toggle-autosave",
-    "toggle-watch",
-    "toggle-tree",
-    "toggle-wrap",
-    "toggle-line-numbers",
-    "toggle-toolbar",
-    "theme-auto",
-    "theme-light",
-    "theme-dark",
-    "icons-stars",
-    "icons-type",
-    "icons-none",
-];
+pub fn run() -> eframe::Result {
+    let config = Config::load();
+    // Read while the window is being made.
+    let fonts = theme::load_fonts(&config.settings);
+    let state = config::load_state();
+    let file = std::env::args_os().nth(1).map(PathBuf::from);
+    let mut viewport = ViewportBuilder::default()
+        .with_title("cherrust")
+        .with_app_id(APP_ID)
+        .with_inner_size([state.width as f32, state.height as f32])
+        .with_maximized(state.maximized);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
+        viewport = viewport.with_icon(icon);
+    }
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
+        viewport,
+        // `check_glyphs` adds it when it is needed.
+        system_font_fallback: false,
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    if on_wayland() && config.settings.minimize_to_tray && is_set("DISPLAY") {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_x11();
+        }));
+    }
+    // Wayland cannot bring a hidden window back.
+    let can_hide = !on_wayland() || options.event_loop_builder.is_some();
+    eframe::run_native(
+        "cherrust",
+        options,
+        Box::new(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, config, fonts);
+            app.can_hide = can_hide;
+            app.start(file);
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+fn is_set(variable: &str) -> bool {
+    std::env::var_os(variable).is_some_and(|v| !v.is_empty())
+}
+
+/// Where the window goes, unless told otherwise.
+fn on_wayland() -> bool {
+    is_set("WAYLAND_DISPLAY") || is_set("WAYLAND_SOCKET")
+}
 
 pub struct App {
-    pub app: gtk::Application,
-    pub window: gtk::ApplicationWindow,
-    pub config: RefCell<Config>,
-    pub doc: RefCell<Option<Doc>>,
-    pub tree: tree::Tree,
-    pub editor: editor::Editor,
-    pub find: find::Find,
-    paned: gtk::Paned,
-    status_left: gtk::Label,
-    status_right: gtk::Label,
-    recent_menu: gio::Menu,
+    pub ctx: Context,
+    pub config: Config,
+    pub colors: Colors,
+    pub doc: Option<Doc>,
+    pub tree: Tree,
+    pub tree_scroll: f32,
+    pub tree_visible: bool,
+    pub pane: f32,
+    pub editor: Editor,
+    pub find: Find,
+    pub dialogs: VecDeque<Dialog>,
+    pub picker: Option<Picker>,
+    pub recent: Vec<PathBuf>,
+    /// Changes of an earlier run, while asking what to do with them.
+    recovery: Option<Recovery>,
+    keys: Vec<(Combo, &'static str)>,
+    /// Known since the last `refresh_title`.
+    pub dirty: bool,
+    title: String,
+    pub path_shown: String,
     /// The outside change seen at the last check, and the one the user chose
     /// to ignore.
-    seen: Cell<Option<(SystemTime, u64)>>,
-    ignored: Cell<Option<(SystemTime, u64)>>,
-    css: gtk::CssProvider,
-    closing: Cell<bool>,
+    seen: Option<(SystemTime, u64)>,
+    ignored: Option<(SystemTime, u64)>,
+    next_check: Instant,
+    /// When to autosave, and when the first unsaved change was made.
+    autosave: Option<(Instant, Instant)>,
+    autosave_failed: bool,
+    recovery_due: Option<Instant>,
+    problem: Option<(Instant, Option<&'static str>)>,
+    last_input: Instant,
+    tree_was_focused: bool,
+    closing: bool,
     /// Present only with "minimize_to_tray".
-    tray: RefCell<Option<tray::Tray>>,
+    tray: Option<tray::Tray>,
+    can_hide: bool,
     /// The window is hidden, and the tray icon brings it back.
-    in_tray: Cell<bool>,
-    toolbar: gtk::Box,
-    autosave_toggle: gtk::CheckButton,
+    in_tray: bool,
     /// Present only while the theme is "auto".
-    system: RefCell<Option<theme::System>>,
-    initial_theme: String,
-    /// Runs while the file is watched.
-    watcher: RefCell<Option<glib::SourceId>>,
-    /// Pending autosave, and when the first unsaved change was made.
-    pending: RefCell<Option<(glib::SourceId, Instant)>>,
-    /// Set after a failed autosave, so that the error is shown only once.
-    autosave_failed: Cell<bool>,
-    /// Pending write of the recovery file.
-    recovery: RefCell<Option<glib::SourceId>>,
-    /// Why the document cannot be saved, and when that was checked.
-    problem: Cell<Option<(Instant, Option<&'static str>)>>,
-}
-
-pub fn run() -> glib::ExitCode {
-    // The Cairo renderer starts faster than GL or Vulkan and a text UI does
-    // not need either. Set GSK_RENDERER to override.
-    if std::env::var_os("GSK_RENDERER").is_none() {
-        // SAFETY: no other thread exists yet.
-        unsafe {
-            std::env::set_var("GSK_RENDERER", "cairo");
-            if std::env::var_os("GDK_DISABLE").is_none() {
-                std::env::set_var("GDK_DISABLE", "gl,vulkan");
-            }
-        }
-    }
-    let app = gtk::Application::builder()
-        .application_id(APP_ID)
-        .flags(gio::ApplicationFlags::NON_UNIQUE | gio::ApplicationFlags::HANDLES_OPEN)
-        .build();
-    app.connect_activate(|app| {
-        start(app, None);
-    });
-    app.connect_open(|app, files, _| {
-        start(app, files.first().and_then(|f| f.path()));
-    });
-    app.run()
-}
-
-fn start(app: &gtk::Application, file: Option<PathBuf>) {
-    let this = App::new(app);
-    this.apply_settings();
-    this.window.present();
-    let last = config::load_state().last_document;
-    let reopen = this.config.borrow().settings.reopen_last_document;
-    match file.or_else(|| last.filter(|p| reopen && p.exists())) {
-        Some(path) if path.exists() => this.open(&path),
-        Some(path) => this.create(&path),
-        None => this.show_node(None),
-    }
-    this.report_problems();
+    system: Option<theme::System>,
+    /// What "auto" meant when the theme was applied.
+    system_dark: bool,
+    /// System fonts are being used for characters that our fonts lack.
+    fallback: bool,
+    glyphs_checked: u64,
 }
 
 impl App {
-    fn new(app: &gtk::Application) -> Rc<App> {
-        let config = Config::load();
+    pub fn new(ctx: &Context, mut config: Config, fonts: theme::Loading) -> App {
+        theme::install_fonts(ctx, fonts, config.settings.tab_width);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let state = config::load_state();
-
-        let window = gtk::ApplicationWindow::builder()
-            .application(app)
-            .title("cherrust")
-            .icon_name(APP_ID)
-            .default_width(state.width)
-            .default_height(state.height)
-            .maximized(state.maximized)
-            .build();
-        let tree = tree::Tree::new();
-        let editor = editor::Editor::new();
-        let find = find::Find::new();
-
-        let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        right.append(&editor.scroll);
-        right.append(&find.root);
-        let paned = gtk::Paned::builder()
-            .start_child(&tree.scroll)
-            .end_child(&right)
-            .position(state.pane)
-            .resize_start_child(false)
-            .shrink_start_child(false)
-            .shrink_end_child(false)
-            .vexpand(true)
-            .build();
-        tree.scroll.set_visible(state.tree_visible);
-
-        let status_left = gtk::Label::builder()
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .build();
-        let status_right = gtk::Label::builder().xalign(1.0).build();
-        let status = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        status.add_css_class("statusbar");
-        status.append(&status_left);
-        status.append(&status_right);
-
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let recent_menu = gio::Menu::new();
-        root.append(&gtk::PopoverMenuBar::from_model(Some(&menu::menu(
-            &recent_menu,
-        ))));
-        let (toolbar, autosave_toggle) = toolbar::build();
-        root.append(&toolbar);
-        root.append(&paned);
-        root.append(&status);
-        window.set_child(Some(&root));
-
-        let css = gtk::CssProvider::new();
-        if let Some(display) = gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &css,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
-
-        let this = Rc::new(App {
-            app: app.clone(),
-            window,
-            config: RefCell::new(config),
-            doc: RefCell::new(None),
-            tree,
-            editor,
-            find,
-            paned,
-            status_left,
-            status_right,
-            recent_menu,
-            seen: Cell::new(None),
-            ignored: Cell::new(None),
-            css,
-            closing: Cell::new(false),
-            tray: Default::default(),
-            in_tray: Cell::new(false),
-            toolbar,
-            autosave_toggle,
-            system: Default::default(),
-            initial_theme: theme::initial_theme(),
-            watcher: Default::default(),
-            pending: Default::default(),
-            autosave_failed: Cell::new(false),
-            recovery: Default::default(),
-            problem: Cell::new(None),
-        });
-        this.install_actions();
-        let open_recent = gio::SimpleAction::new("open-recent", Some(glib::VariantTy::STRING));
-        let weak = Rc::downgrade(&this);
-        open_recent.connect_activate(move |_, target| {
-            let (Some(app), Some(path)) = (
-                weak.upgrade(),
-                target.and_then(|t| t.str().map(PathBuf::from)),
-            ) else {
-                return;
-            };
-            if path.exists() {
-                app.leave_document(move |app| app.open(&path));
-            } else {
-                app.error(
-                    "Cannot open the document",
-                    format!("{} no longer exists", path.display()),
-                );
-            }
-        });
-        this.window.add_action(&open_recent);
-        this.fill_recent();
-        let app_ref = this.clone();
-        this.autosave_toggle.connect_toggled(move |button| {
-            let on = app_ref.config.borrow().settings.autosave;
-            if button.is_active() != on {
-                app_ref.run_action("toggle-autosave");
-            }
-        });
-        let weak = Rc::downgrade(&this);
-        this.tree.scroll.connect_visible_notify(move |_| {
-            if let Some(app) = weak.upgrade() {
-                app.show_toggles();
-            }
-        });
-        let weak = Rc::downgrade(&this);
-        this.window.connect_title_notify(move |_| {
-            if let Some(app) = weak.upgrade()
-                && let Some(tray) = app.tray.borrow().as_ref()
-            {
-                tray.title_changed();
-            }
-        });
-        tree::connect(&this);
-        editor::connect(&this);
-        find::connect(&this);
-
-        // Bubble phase: menus, the find bar and the like get Escape first.
-        let keys = gtk::EventControllerKey::new();
-        let app_ref = this.clone();
-        keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let held = gdk::ModifierType::CONTROL_MASK
-                | gdk::ModifierType::ALT_MASK
-                | gdk::ModifierType::SHIFT_MASK;
-            if key != gdk::Key::Escape || modifiers.intersects(held) {
-                return glib::Propagation::Proceed;
-            }
-            // An open menu or drop-down closes before anything else.
-            let popover = gtk::prelude::GtkWindowExt::focus(&app_ref.window)
-                .and_then(|w| w.ancestor(gtk::Popover::static_type()))
-                .and_downcast::<gtk::Popover>();
-            if let Some(popover) = popover.filter(|p| p.is_visible()) {
-                popover.popdown();
-            } else if app_ref.find.root.is_visible() {
-                // The focus is outside the find bar: close that first.
-                app_ref.find.close(&app_ref);
-            } else if app_ref.config.borrow().settings.close_on_escape {
-                if app_ref.tray.borrow().as_ref().is_some_and(|t| t.is_shown()) {
-                    app_ref.minimize_to_tray();
-                } else {
-                    // Like the close button. Saving is synchronous, so it is
-                    // complete before the window goes away.
-                    app_ref.window.close();
-                }
-            }
-            glib::Propagation::Stop
-        });
-        this.window.add_controller(keys);
-
-        let app_ref = this.clone();
-        this.window.connect_close_request(move |_| {
-            if app_ref.closing.get() {
-                return glib::Propagation::Proceed;
-            }
-            app_ref.quit();
-            // With nothing to ask, quit has already finished. GTK ignores a
-            // close() made from inside this handler, so let this one proceed.
-            if app_ref.closing.get() {
-                glib::Propagation::Proceed
-            } else {
-                glib::Propagation::Stop
-            }
-        });
-        this
-    }
-
-    /// Applies fonts, theme, editor options, shortcuts and the toolbar.
-    pub fn apply_settings(self: &Rc<Self>) {
-        let system_dark = self.follow_system(self.config.borrow().settings.theme == "auto");
-        let theme = self.config.borrow_mut().theme(system_dark);
-        let config = self.config.borrow();
-        let s = &config.settings;
-        theme::apply(&self.css, &theme, s);
-        self.editor.apply(s, &theme);
-        self.find
-            .set_color(self, theme::color(&theme.search_match_bg));
-        if self.tree.set_icons(s.tree_icons) {
-            self.tree.refresh(self, self.editor.node());
-        }
-
-        for (action, _) in config::SHORTCUTS {
-            if !EDITOR_ACTIONS.contains(action) {
-                let keys = s.accelerators(action);
-                let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-                self.app
-                    .set_accels_for_action(&format!("win.{action}"), &keys);
-            }
-        }
-        self.editor.set_shortcuts(s, EDITOR_ACTIONS);
-
-        self.toolbar.set_visible(s.toolbar);
-        self.autosave_toggle.set_active(s.autosave);
-        toolbar::add_shortcut_hints(&self.toolbar, s);
-        if !s.autosave {
-            self.cancel_autosave();
-        }
-        self.watch(s.watch_file);
-        self.use_tray(s.minimize_to_tray);
-        self.show_toggles();
-    }
-
-    /// Updates the checks in the menu.
-    fn show_toggles(&self) {
-        // While settings are being changed: they are applied afterwards.
-        let Ok(config) = self.config.try_borrow() else {
-            return;
+        let theme = config.theme(false);
+        let mut app = App {
+            ctx: ctx.clone(),
+            colors: Colors::new(&theme),
+            config,
+            doc: None,
+            tree: Tree::default(),
+            tree_scroll: 0.0,
+            tree_visible: state.tree_visible,
+            pane: state.pane as f32,
+            editor: Editor::default(),
+            find: Find::default(),
+            dialogs: VecDeque::new(),
+            picker: None,
+            recent: config::recent(),
+            recovery: None,
+            keys: Vec::new(),
+            dirty: false,
+            title: String::new(),
+            path_shown: String::new(),
+            seen: None,
+            ignored: None,
+            next_check: Instant::now(),
+            autosave: None,
+            autosave_failed: false,
+            recovery_due: None,
+            problem: None,
+            last_input: Instant::now(),
+            tree_was_focused: false,
+            closing: false,
+            tray: None,
+            can_hide: true,
+            in_tray: false,
+            system: None,
+            system_dark: false,
+            fallback: false,
+            glyphs_checked: u64::MAX,
         };
-        let s = &config.settings;
-        for name in TOGGLES {
-            let on = match *name {
-                "toggle-autosave" => s.autosave,
-                "toggle-watch" => s.watch_file,
-                "toggle-tree" => self.tree.scroll.get_visible(),
-                "toggle-wrap" => s.line_wrap,
-                "toggle-line-numbers" => s.line_numbers,
-                "toggle-toolbar" => s.toolbar,
-                "theme-auto" => s.theme == "auto",
-                "theme-light" => s.theme == "light",
-                "theme-dark" => s.theme == "dark",
-                "icons-stars" => s.tree_icons == config::TreeIcons::Stars,
-                "icons-type" => s.tree_icons == config::TreeIcons::Type,
-                "icons-none" => s.tree_icons == config::TreeIcons::None,
-                _ => unreachable!("toggle {name}"),
-            };
-            let action = self.window.lookup_action(name);
-            if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
-                action.set_state(&on.to_variant());
-            }
-        }
+        app.apply_settings();
+        app
     }
 
-    /// Starts or stops listening to the desktop's light or dark preference,
-    /// and returns it while listening.
-    fn follow_system(self: &Rc<Self>, on: bool) -> bool {
-        if !on {
-            self.system.take();
-            return false;
+    pub fn start(&mut self, file: Option<PathBuf>) {
+        let last = config::load_state().last_document;
+        let reopen = self.config.settings.reopen_last_document;
+        match file.or_else(|| last.filter(|p| reopen && p.exists())) {
+            Some(path) if path.exists() => self.open(&path),
+            Some(path) => self.create(&path),
+            None => self.refresh_title(),
         }
-        let mut system = self.system.borrow_mut();
-        let system = system.get_or_insert_with(|| {
-            let weak = Rc::downgrade(self);
-            theme::System::new(&self.initial_theme, move || {
-                if let Some(app) = weak.upgrade() {
-                    app.apply_settings();
-                }
-            })
-        });
-        system.is_dark()
+        self.report_problems();
     }
 
-    /// Adds or removes the tray icon.
-    fn use_tray(self: &Rc<Self>, on: bool) {
-        if !on {
-            self.tray.take();
-        } else if self.tray.borrow().is_none() {
-            match tray::Tray::new(self) {
-                Ok(tray) => {
-                    self.tray.replace(Some(tray));
-                }
-                Err(e) => eprintln!("cannot use the system tray: {e}"),
-            }
+    fn apply_settings(&mut self) {
+        if self.config.settings.theme != "auto" {
+            self.system = None;
+        } else if self.system.is_none() {
+            self.system = Some(theme::System::new(&self.ctx));
         }
+        self.system_dark = self.system.as_ref().is_some_and(theme::System::is_dark);
+        let theme = self.config.theme(self.system_dark);
+        self.colors = theme::apply(&self.ctx, &theme);
+        self.keys = keys::all(&self.config.settings);
+        if !self.config.settings.autosave {
+            self.autosave = None;
+        }
+        self.use_tray(self.config.settings.minimize_to_tray);
     }
 
-    /// Hides the window and keeps running. With autosave, changes are saved
-    /// first; without, they stay as they are, unsaved but in the recovery file.
-    fn minimize_to_tray(self: &Rc<Self>) {
-        let hide = |app: &Rc<App>| {
-            app.remember_window();
-            app.in_tray.set(true);
-            app.window.set_visible(false);
-        };
-        if self.is_dirty() && self.config.borrow().settings.autosave {
-            self.save_then(hide);
-        } else {
-            hide(self);
-        }
-    }
-
-    fn show_window(&self) {
-        self.in_tray.set(false);
-        self.window.present();
-    }
-
-    fn quit_from_tray(self: &Rc<Self>) {
-        // Questions need the window, and an open one needs its answer first.
-        let asking = dialog_open();
-        if asking || self.is_dirty() {
-            self.show_window();
-        }
-        if !asking {
-            self.quit();
-        }
-    }
-
-    /// Starts or stops looking for outside changes every two seconds.
-    fn watch(self: &Rc<Self>, on: bool) {
-        match (on, self.watcher.take()) {
-            (true, Some(running)) => {
-                self.watcher.replace(Some(running));
-            }
-            (true, None) => {
-                let weak = Rc::downgrade(self);
-                let source = glib::timeout_add_seconds_local(2, move || match weak.upgrade() {
-                    Some(app) => {
-                        app.check_disk();
-                        glib::ControlFlow::Continue
-                    }
-                    None => glib::ControlFlow::Break,
-                });
-                self.watcher.replace(Some(source));
-            }
-            (false, Some(running)) => running.remove(),
-            (false, None) => {}
-        }
-    }
-
-    fn report_problems(&self) {
-        let problems = std::mem::take(&mut self.config.borrow_mut().problems);
-        if !problems.is_empty() {
-            dialogs::message(
-                &self.window,
-                "Configuration problem, using defaults",
-                &problems.join("\n"),
-            );
-        }
-    }
-
-    fn change_settings(self: &Rc<Self>, change: impl FnOnce(&mut config::Settings)) {
-        {
-            let mut config = self.config.borrow_mut();
-            // Start from the file, so that edits made by hand are not lost.
-            *config = Config::load();
-            change(&mut config.settings);
-            config.save();
+    fn change_settings(&mut self, change: impl FnOnce(&mut config::Settings)) {
+        // Start from the file, so that edits made by hand are not lost.
+        let fonts =
+            |s: &config::Settings| (s.editor_font.clone(), s.tree_font.clone(), s.tab_width);
+        let before = fonts(&self.config.settings);
+        self.config = Config::load();
+        change(&mut self.config.settings);
+        self.config.save();
+        if fonts(&self.config.settings) != before {
+            let s = &self.config.settings;
+            theme::install_fonts(&self.ctx, theme::load_fonts(s), s.tab_width);
         }
         self.apply_settings();
         self.report_problems();
     }
 
+    fn report_problems(&mut self) {
+        let problems = std::mem::take(&mut self.config.problems);
+        if !problems.is_empty() {
+            self.message("Configuration problem, using defaults", problems.join("\n"));
+        }
+    }
+
+    pub fn message(&mut self, title: &str, detail: impl Into<String>) {
+        self.ask(title, detail, vec![("Close", Answer::Nothing)], 0);
+    }
+
+    pub fn error(&mut self, title: &str, e: impl std::fmt::Display) {
+        self.message(title, e.to_string());
+    }
+
+    /// Asks a question. The first answer is for Escape, `default` for Enter.
+    fn ask(
+        &mut self,
+        title: &str,
+        detail: impl Into<String>,
+        answers: Vec<(&'static str, Answer)>,
+        default: usize,
+    ) {
+        self.dialogs.push_back(Dialog::Question {
+            title: title.into(),
+            detail: detail.into(),
+            answers,
+            default,
+        });
+    }
+
+    /// Something modal is open.
+    pub fn is_asking(&self) -> bool {
+        !self.dialogs.is_empty() || self.picker.is_some()
+    }
+
+    pub fn key_label(&self, action: &str) -> String {
+        let key = self.keys.iter().find(|(_, a)| *a == action);
+        key.map(|(k, _)| k.label()).unwrap_or_default()
+    }
+
     // ----- documents -----
 
-    /// Runs `f` on the open document, if any.
-    pub fn with_doc<R>(&self, f: impl FnOnce(&Doc) -> R) -> Option<R> {
-        self.doc.borrow().as_ref().map(f)
-    }
-
-    /// Runs `f` on the open document, if any, for a change. `f` must not
-    /// call back into the app: the document stays borrowed meanwhile.
-    pub fn with_doc_mut<R>(&self, f: impl FnOnce(&mut Doc) -> R) -> Option<R> {
-        self.doc.borrow_mut().as_mut().map(f)
-    }
-
-    pub fn error(&self, title: &str, e: impl std::fmt::Display) {
-        dialogs::message(&self.window, title, &e.to_string());
-    }
-
-    fn create(self: &Rc<Self>, path: &Path) {
+    fn create(&mut self, path: &Path) {
         match Doc::create(path) {
             Ok(doc) => self.set_doc(doc),
             Err(e) => {
@@ -517,15 +282,7 @@ impl App {
         }
     }
 
-    /// The document stays open after all: if its changes were given up to
-    /// open another one, protect them again.
-    fn keep_protected(self: &Rc<Self>) {
-        if self.is_dirty() {
-            self.schedule_recovery();
-        }
-    }
-
-    pub fn open(self: &Rc<Self>, path: &Path) {
+    pub fn open(&mut self, path: &Path) {
         match Doc::open(path) {
             Ok(doc) => self.set_doc(doc),
             Err(e) => {
@@ -535,373 +292,290 @@ impl App {
         }
     }
 
-    fn fill_recent(&self) {
-        self.recent_menu.remove_all();
-        let files = gio::Menu::new();
-        for path in config::recent() {
-            let Some(text) = path.to_str() else { continue };
-            // A single underscore would be read as a mnemonic.
-            let item = gio::MenuItem::new(Some(&short_path(&path).replace('_', "__")), None);
-            item.set_action_and_target_value(Some("win.open-recent"), Some(&text.to_variant()));
-            files.append_item(&item);
+    /// The document stays open after all: if its changes were given up to
+    /// open another one, protect them again.
+    fn keep_protected(&mut self) {
+        if self.is_dirty() {
+            self.schedule_recovery();
         }
-        self.recent_menu.append_section(None, &files);
-        let clear = gio::Menu::new();
-        clear.append(Some("_Clear List"), Some("win.clear-recent"));
-        self.recent_menu.append_section(None, &clear);
     }
 
-    fn note_recent(&self, path: &Path) {
+    fn note_recent(&mut self, path: &Path) {
         if let Err(e) = config::add_recent(path) {
             eprintln!("cannot store recent documents: {e}");
         }
-        self.fill_recent();
+        self.recent = config::recent();
     }
 
-    /// Picks up changes that another program made to the document.
-    fn check_disk(self: &Rc<Self>) {
-        // Not under an open dialog: it may refer to nodes that would change.
-        if dialog_open() {
-            return;
-        }
-        let now = match self.doc.borrow().as_ref() {
-            Some(doc) if doc.changed_on_disk() => doc.disk_stamp(),
-            _ => None,
-        };
-        let before = self.seen.replace(now);
-        // Wait until two checks agree, so a file still being written is left alone.
-        if now.is_none() || now != before || now == self.ignored.get() {
-            if now != before {
-                self.update_title();
-            }
-            return;
-        }
-        if !self.is_dirty() {
-            self.reload();
-            return;
-        }
-        // Ask when the window is back.
-        if self.in_tray.get() {
-            return;
-        }
-        self.ignored.set(now);
-        let app = self.clone();
-        // Enter keeps the changes: the question may come up while typing.
-        dialogs::choose(
-            &self.window,
-            "The file was changed by another program",
-            "You also have unsaved changes. Reload discards them. If you keep yours, notes you have not \
-             opened yet show the other program's version, and saving asks before overwriting it.",
-            &["Keep mine", "Reload"],
-            0,
-            move |answer| {
-                if answer == 1 {
-                    app.reload();
-                }
-            },
-        );
-    }
-
-    fn reload(self: &Rc<Self>) {
-        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else {
-            return;
-        };
-        // On failure keep what we have; the next check tries again.
-        let Ok(doc) = Doc::open(&path) else { return };
-        let node = self.editor.node();
-        let buffer = self.editor.view.buffer();
-        let cursor = buffer.cursor_position();
-        let focused = self.editor.view.has_focus();
-        let expanded = self.tree.expanded().into_iter().collect();
-        self.cancel_autosave();
-        self.discard_recovery();
-        self.editor.reset();
-        self.find.clear_results();
-        let select = node
-            .filter(|&n| doc.exists(n))
-            .or_else(|| doc.children(ROOT).first().copied());
-        self.doc.replace(Some(doc));
-        self.tree.load(self, expanded, select);
-        if select == node {
-            let buffer = self.editor.view.buffer();
-            buffer.place_cursor(&buffer.iter_at_offset(cursor));
-        }
-        if focused {
-            self.editor.view.grab_focus();
-        }
-        self.update_title();
-    }
-
-    fn export(self: &Rc<Self>, what: &str) {
-        if self.with_doc(|_| ()).is_none() {
-            return;
-        }
-        self.sync();
-        let app = self.clone();
-        if what == "export-node" {
-            let Some(node) = self.editor.node() else {
-                return;
-            };
-            let name = self.with_doc(|d| {
-                let p = d.get(node)?;
-                Some(format!(
-                    "{}.{}",
-                    export::file_stem(&p.name),
-                    export::extension(p.kind)
-                ))
-            });
-            let Some(name) = name.flatten() else { return };
-            dialogs::save_any(&self.window, &name, move |path| {
-                let result = app.with_doc(|d| export::node(d, node, &path));
-                if let Some(Err(e)) = result {
-                    app.error("Export failed", e);
-                }
-            });
-            return;
-        }
-        let root = if what == "export-all" {
-            Some(ROOT)
-        } else {
-            self.editor.node()
-        };
-        let Some(root) = root else { return };
-        dialogs::pick_folder(&self.window, "Export into folder", move |folder| {
-            let result = app.with_doc(|d| export::tree(d, root, &folder));
-            match result {
-                Some(Ok((target, count))) => dialogs::message(
-                    &app.window,
-                    "Exported",
-                    &format!("{count} files in {}", target.display()),
-                ),
-                Some(Err(e)) => app.error("Export failed", e),
-                None => {}
-            }
-        });
-    }
-
-    fn set_doc(self: &Rc<Self>, doc: Doc) {
-        self.cancel_autosave();
-        self.cancel_recovery();
+    fn set_doc(&mut self, doc: Doc) {
+        self.autosave = None;
+        self.recovery_due = None;
         self.remember_document();
         let path = doc.path().to_path_buf();
         let saved = config::load_state()
             .documents
             .remove(&path.display().to_string())
             .unwrap_or_default();
-        let expanded: HashSet<i64> = saved.expanded.into_iter().collect();
-        let selected = saved.selected;
         self.note_recent(&path);
-        self.ignored.set(None);
-        self.editor.reset();
+        self.ignored = None;
         self.find.clear_results();
-        let first = if doc.exists(selected) {
-            Some(selected)
-        } else {
-            doc.children(ROOT).first().copied()
-        };
-        self.doc.replace(Some(doc));
-        self.tree.load(self, expanded, first);
-        if first.is_some() {
-            self.editor.view.grab_focus();
-        } else {
-            self.tree.focus();
-        }
-        self.update_title();
+        let expanded = saved.expanded.into_iter().collect();
+        self.load(doc, expanded, Some(saved.selected));
+        self.focus_note();
         self.offer_recovery();
     }
 
-    fn remember_document(&self) {
-        let doc = self.doc.borrow();
-        let Some(doc) = doc.as_ref() else { return };
-        let path = doc.path();
-        let expanded = self
-            .tree
-            .expanded()
-            .into_iter()
-            .filter(|&id| doc.exists(id))
-            .collect();
-        let selected = self.editor.node().unwrap_or(ROOT);
-        let used = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let entry = DocState {
-            expanded,
-            selected,
-            used,
+    fn focus_note(&mut self) {
+        if self.editor.node().is_some() {
+            self.editor.focus = true;
+        } else {
+            self.tree.focus = true;
+        }
+    }
+
+    /// Shows a document, with `select` or else the first note.
+    fn load(&mut self, doc: Doc, expanded: HashSet<i64>, select: Option<i64>) {
+        self.editor.reset(&self.ctx);
+        self.tree.expanded = expanded;
+        let first = doc.children(ROOT).first().copied();
+        let select = select.filter(|&n| doc.exists(n)).or(first);
+        self.doc = Some(doc);
+        self.refresh_tree(select);
+    }
+
+    fn reload(&mut self) {
+        let Some(path) = self.doc.as_ref().map(|d| d.path().to_path_buf()) else {
+            return;
         };
+        // On failure keep what we have; the next check tries again.
+        let Ok(doc) = Doc::open(&path) else { return };
+        let node = self.editor.node();
+        let cursor = self.editor.selection(&self.ctx).end;
+        let focused = self.editor.has_focus(&self.ctx);
+        self.autosave = None;
+        self.discard_recovery();
+        self.find.clear_results();
+        let expanded = std::mem::take(&mut self.tree.expanded);
+        self.load(doc, expanded, node);
+        if self.editor.node() == node {
+            self.editor.select(&self.ctx, cursor..cursor);
+        }
+        self.editor.focus = focused;
+    }
+
+    fn remember_document(&self) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        let expanded = &self.tree.expanded;
+        let entry = DocState {
+            expanded: expanded
+                .iter()
+                .copied()
+                .filter(|&id| doc.exists(id) && !doc.children(id).is_empty())
+                .collect(),
+            selected: self.editor.node().unwrap_or(ROOT),
+            used: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        };
+        let path = doc.path().display().to_string();
         let stored = config::update_state(|state| {
-            state.documents.insert(path.display().to_string(), entry);
+            state.documents.insert(path, entry);
         });
         if let Err(e) = stored {
             eprintln!("cannot save the state of the document: {e}");
         }
     }
 
+    fn remember_window(&self) {
+        let document = self.doc.as_ref().map(|d| d.path().to_path_buf());
+        let (size, maximized) = self.ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect.map(|r| r.size()), v.maximized)
+        });
+        let stored = config::update_state(|state| {
+            state.maximized = maximized.unwrap_or(false);
+            if let Some(size) = size.filter(|_| !state.maximized) {
+                (state.width, state.height) = (size.x as i32, size.y as i32);
+            }
+            state.tree_visible = self.tree_visible;
+            if self.tree_visible {
+                state.pane = self.pane as i32;
+            }
+            if document.is_some() {
+                state.last_document = document;
+            }
+        });
+        if let Err(e) = stored {
+            eprintln!("cannot save window state: {e}");
+        }
+    }
+
     /// Copies edited text from the editor into the document.
-    pub fn sync(&self) {
-        self.with_doc_mut(|doc| self.editor.sync(doc));
+    pub fn sync(&mut self) {
+        if let Some(doc) = self.doc.as_mut() {
+            self.editor.sync(doc);
+        }
     }
 
-    pub fn is_dirty(&self) -> bool {
-        self.editor.is_modified() || self.doc.borrow().as_ref().is_some_and(Doc::is_dirty)
+    fn is_dirty(&self) -> bool {
+        self.editor.is_modified() || self.doc.as_ref().is_some_and(Doc::is_dirty)
     }
 
-    // ----- display -----
-
-    pub fn update_title(&self) {
-        self.problem.set(None);
-        let doc = self.doc.borrow();
-        let mark = if self.editor.is_modified() || doc.as_ref().is_some_and(Doc::is_dirty) {
-            "*"
-        } else {
-            ""
-        };
-        match doc.as_ref() {
+    pub fn refresh_title(&mut self) {
+        self.problem = None;
+        self.dirty = self.is_dirty();
+        let mark = if self.dirty { "*" } else { "" };
+        let title = match self.doc.as_ref() {
             Some(d) => {
                 let path = d.path();
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let folder = path.parent().map(short_path).unwrap_or_default();
-                self.window.set_title(Some(&format!(
-                    "{mark}{name} ({folder}) — cherrust {VERSION}"
-                )));
                 let node = self.editor.node();
-                self.status_left
-                    .set_text(&node.map(|n| d.breadcrumb(n)).unwrap_or_default());
+                self.path_shown = node.map(|n| d.breadcrumb(n)).unwrap_or_default();
+                format!("{mark}{name} ({folder}) — cherrust {VERSION}")
             }
             None => {
-                self.window.set_title(Some(&format!("cherrust {VERSION}")));
-                self.status_left
-                    .set_text("No document: use File → New or Open");
+                self.path_shown = "No document: use File → New or Open".into();
+                format!("cherrust {VERSION}")
             }
+        };
+        if title != self.title {
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            if let Some(tray) = &self.tray {
+                tray.set_title(&title);
+            }
+            self.title = title;
         }
-        drop(doc);
-        self.update_position();
     }
 
-    pub fn update_position(&self) {
-        let Some(node) = self.editor.node() else {
-            self.status_right.set_text("");
-            return;
+    pub fn status(&mut self) -> String {
+        let props = self
+            .editor
+            .node()
+            .and_then(|n| self.doc.as_ref()?.get(n).cloned());
+        let Some(p) = props else {
+            return String::new();
         };
-        let doc = self.doc.borrow();
-        let Some(c) = doc.as_ref().and_then(|d| d.get(node)) else {
-            return;
+        let (line, column) = self.editor.position;
+        let ro = if p.read_only { "  read only" } else { "" };
+        let saved = match self.save_problem() {
+            Some(problem) => problem,
+            None if self.dirty => "modified",
+            None => "saved",
         };
-        let (line, column) = self.editor.position();
-        let ro = if c.read_only { "  read only" } else { "" };
-        let saved = if let Some(problem) = self.save_problem() {
-            problem
-        } else if self.window.title().is_some_and(|t| t.starts_with('*')) {
-            "modified"
-        } else {
-            "saved"
-        };
-        self.status_right.set_text(&format!(
-            "{}{ro}  Ln {line}, Col {column}  {saved}",
-            c.kind.as_str()
-        ));
+        format!("{}{ro}  Ln {line}, Col {column}  {saved}", p.kind.as_str())
     }
+
+    // ----- tray -----
+
+    /// Adds or removes the tray icon.
+    fn use_tray(&mut self, on: bool) {
+        if !on {
+            self.tray = None;
+        } else if self.tray.is_none() {
+            match tray::Tray::new(&self.ctx, &self.title) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(e) => eprintln!("cannot use the system tray: {e}"),
+            }
+        }
+    }
+
+    /// Escape, when nothing else needs the key: hides the window in the tray,
+    /// or closes the app. With autosave, changes are saved before hiding;
+    /// without, they stay unsaved, but in the recovery file.
+    fn escape(&mut self) {
+        if !self.can_hide || !self.tray.as_ref().is_some_and(tray::Tray::is_shown) {
+            self.leave_document(Then::Quit);
+        } else if self.is_dirty() && self.config.settings.autosave {
+            self.save(false, false, Then::Hide);
+        } else {
+            self.hide_window();
+        }
+    }
+
+    fn hide_window(&mut self) {
+        self.remember_window();
+        self.in_tray = true;
+        self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn show_window(&mut self) {
+        self.in_tray = false;
+        for command in [
+            ViewportCommand::Visible(true),
+            ViewportCommand::Minimized(false),
+            ViewportCommand::Focus,
+        ] {
+            self.ctx.send_viewport_cmd(command);
+        }
+    }
+
+    fn check_tray(&mut self) {
+        while let Some(command) = self.tray.as_ref().and_then(tray::Tray::command) {
+            // An open question needs its answer first.
+            if command == tray::Command::Quit && !self.is_asking() {
+                self.leave_document(Then::Quit);
+            } else {
+                self.show_window();
+            }
+        }
+        // Questions need the window, and without the icon there is no way back.
+        let gone = !self.tray.as_ref().is_some_and(tray::Tray::is_shown);
+        if self.in_tray && !self.closing && (gone || self.is_asking()) {
+            self.show_window();
+        }
+    }
+
+    // ----- tree -----
 
     /// Shows a node in the editor.
-    pub fn show_node(&self, node: Option<i64>) {
-        let result = match self.doc.borrow_mut().as_mut() {
-            Some(doc) => self.editor.show(doc, node),
-            None => {
-                self.editor.reset();
-                Ok(())
-            }
-        };
-        if let Err(e) = result {
+    pub fn show_node(&mut self, node: Option<i64>) {
+        if let Some(doc) = self.doc.as_mut()
+            && (node != self.editor.node() || node.is_none())
+            && let Err(e) = self.editor.show_node(&self.ctx, doc, node)
+        {
             self.error("Cannot read the node", e);
         }
-        self.update_title();
+        self.refresh_title();
     }
 
-    // ----- actions -----
-
-    fn install_actions(self: &Rc<Self>) {
-        for (name, _) in config::SHORTCUTS {
-            let action = if TOGGLES.contains(name) {
-                gio::SimpleAction::new_stateful(name, None, &false.to_variant())
-            } else {
-                gio::SimpleAction::new(name, None)
-            };
-            let app = self.clone();
-            let name = *name;
-            action.connect_activate(move |_, _| app.run_action(name));
-            self.window.add_action(&action);
+    /// Expands the way to a node and shows it.
+    pub fn select(&mut self, node: i64) {
+        if let Some(doc) = self.doc.as_ref() {
+            self.tree.reveal(doc, node);
         }
+        self.show_node(Some(node));
     }
 
-    /// Applies a change to the tree and shows `select` afterwards.
-    pub fn edit_tree(self: &Rc<Self>, change: impl FnOnce(&mut Doc) -> Result<Option<i64>, Error>) {
+    fn refresh_tree(&mut self, select: Option<i64>) {
+        self.tree.rebuild(self.doc.as_ref());
+        // Its properties may have changed, so show it even if it is shown.
+        if let Some(doc) = self.doc.as_mut()
+            && let Err(e) = self.editor.show_node(&self.ctx, doc, select)
+        {
+            self.error("Cannot read the node", e);
+        }
+        if let (Some(node), Some(doc)) = (select, self.doc.as_ref()) {
+            self.tree.reveal(doc, node);
+        }
+        self.refresh_title();
+    }
+
+    /// Applies a change to the tree and shows the node it returns.
+    pub fn edit_tree(&mut self, change: impl FnOnce(&mut Doc) -> Result<Option<i64>, Error>) {
         self.sync();
-        let result = match self.doc.borrow_mut().as_mut() {
-            Some(doc) => change(doc),
-            None => return,
-        };
-        match result {
+        let Some(doc) = self.doc.as_mut() else { return };
+        match change(doc) {
             Ok(select) => {
-                self.tree.refresh(self, select);
+                self.refresh_tree(select);
                 self.changed();
             }
             Err(e) => self.error("Cannot change the tree", e),
         }
-        self.update_title();
     }
 
-    fn add_node(self: &Rc<Self>, child: bool) {
-        if self.with_doc(|_| ()).is_none() {
-            return;
-        }
-        let selected = self.editor.node();
-        let kind = selected
-            .and_then(|n| self.with_doc(|d| d.get(n).map(|p| p.kind)).flatten())
-            .unwrap_or(Kind::Text);
-        let app = self.clone();
-        let blank = Props {
-            kind,
-            ..Default::default()
-        };
-        dialogs::properties(&self.window, "New node", &blank, move |p| {
-            app.edit_tree(|doc| {
-                let id = match selected {
-                    Some(parent) if child => doc.add_child(parent, &p.name, p.kind),
-                    Some(sibling) => doc.add_after(sibling, &p.name, p.kind),
-                    None => doc.add_child(ROOT, &p.name, p.kind),
-                };
-                doc.set_props(id, p);
-                Ok(Some(id))
-            });
-            app.editor.view.grab_focus();
-        });
-    }
-
-    fn edit_properties(self: &Rc<Self>) {
-        let Some(node) = self.editor.node() else {
-            return;
-        };
-        let Some(current) = self.with_doc(|d| d.get(node).cloned()).flatten() else {
-            return;
-        };
-        let app = self.clone();
-        dialogs::properties(&self.window, "Node properties", &current, move |p| {
-            // The tree is built again, which loses the row with the focus.
-            let in_tree = gtk::prelude::GtkWindowExt::focus(&app.window)
-                .is_some_and(|w| w.is_ancestor(&app.tree.scroll));
-            app.edit_tree(|doc| {
-                doc.set_props(node, p.clone());
-                Ok(Some(node))
-            });
-            app.show_node(Some(node));
-            if in_tree {
-                app.tree.focus();
-            }
-        });
-    }
-
-    /// Moves the node to the trash, from where it can be restored.
-    fn delete_node(self: &Rc<Self>) {
+    fn delete_node(&mut self) {
         let Some(node) = self.editor.node() else {
             return;
         };
@@ -919,136 +593,248 @@ impl App {
         });
     }
 
-    fn move_node(self: &Rc<Self>, step: fn(&mut Doc, i64) -> bool) {
-        let Some(node) = self.editor.node() else {
-            return;
+    fn move_node(&mut self, step: fn(&mut Doc, i64) -> bool) {
+        if let Some(node) = self.editor.node() {
+            self.edit_tree(|doc| {
+                step(doc, node);
+                Ok(Some(node))
+            });
+        }
+    }
+
+    fn ask_properties(&mut self, title: &'static str, make: Option<bool>) {
+        let current = self
+            .editor
+            .node()
+            .and_then(|n| self.doc.as_ref()?.get(n).cloned());
+        let props = match (make, current) {
+            (Some(_), current) => Props {
+                kind: current.map_or(Kind::Text, |p| p.kind),
+                ..Default::default()
+            },
+            (None, Some(current)) => current,
+            (None, None) => return,
         };
-        self.edit_tree(|doc| {
-            step(doc, node);
-            Ok(Some(node))
+        self.dialogs.push_back(Dialog::Properties {
+            title,
+            make,
+            props,
+            fresh: true,
+            in_tree: self.ctx.memory(|m| m.has_focus(tree::id())),
         });
     }
 
-    fn run_action(self: &Rc<Self>, name: &str) {
-        match name {
-            // The file is chosen first: cancelling that must not cost anything.
-            "new" => {
-                let app = self.clone();
-                dialogs::save_file(&self.window, None, "notes.crb", move |path| {
-                    app.leave_document(move |app| app.create(&path));
-                });
+    /// Adds a node (a child with `Some(true)`) or changes the selected one.
+    pub fn set_properties(&mut self, make: Option<bool>, props: Props, in_tree: bool) {
+        let selected = self.editor.node();
+        self.edit_tree(|doc| {
+            let id = match (make, selected) {
+                (None, Some(node)) => node,
+                (Some(true), Some(parent)) => doc.add_child(parent, &props.name, props.kind),
+                (_, Some(sibling)) => doc.add_after(sibling, &props.name, props.kind),
+                (_, None) => doc.add_child(ROOT, &props.name, props.kind),
+            };
+            doc.set_props(id, props);
+            Ok(Some(id))
+        });
+        if make.is_none() && in_tree {
+            self.tree.focus = true;
+        } else {
+            self.editor.focus = true;
+        }
+    }
+
+    // ----- each frame -----
+
+    /// Picks up changes that another program made to the document.
+    fn check_disk(&mut self) {
+        // Not under an open dialog: it may refer to nodes that would change.
+        if self.is_asking() {
+            return;
+        }
+        let changed = self.doc.as_ref().filter(|d| d.changed_on_disk());
+        let now = changed.and_then(Doc::disk_stamp);
+        let before = std::mem::replace(&mut self.seen, now);
+        // Wait until two checks agree, so a file still being written is left alone.
+        if now.is_none() || now != before || now == self.ignored {
+            if now != before {
+                self.refresh_title();
             }
-            "open" => {
-                let app = self.clone();
-                dialogs::open_file(&self.window, move |path| {
-                    app.leave_document(move |app| app.open(&path));
-                });
+            return;
+        }
+        if !self.is_dirty() {
+            return self.reload();
+        }
+        // Ask when the window is back.
+        if self.in_tray {
+            return;
+        }
+        self.ignored = now;
+        // Enter keeps the changes: the question may come up while typing.
+        self.ask(
+            "The file was changed by another program",
+            "You also have unsaved changes. Reload discards them. If you keep yours, notes you have \
+             not opened yet show the other program's version, and saving asks before overwriting it.",
+            vec![("Keep mine", Answer::Nothing), ("Reload", Answer::Reload)],
+            0,
+        );
+    }
+
+    fn timers(&mut self) {
+        let now = Instant::now();
+        if self.autosave.is_some_and(|(due, _)| due <= now) {
+            self.autosave = None;
+            self.autosave_now();
+        }
+        if self.recovery_due.is_some_and(|due| due <= now) {
+            self.recovery_due = None;
+            self.sync();
+            if let Some(Err(e)) = self.doc.as_mut().map(Doc::write_recovery) {
+                eprintln!("cannot write the recovery file: {e}");
             }
-            "save" => self.save_then(|_| {}),
-            "save-as" => self.save_as_then(false, Rc::new(|_| {})),
-            "quit" => self.quit(),
-            "export-node" | "export-subtree" | "export-all" => self.export(name),
-            "import-recovery" => self.choose_recovery(),
-            "clear-recent" => {
-                if let Err(e) = config::clear_recent() {
-                    self.error("Cannot clear the list", e);
-                }
-                self.fill_recent();
-            }
-            "undo" => self.editor.undo(),
-            "redo" => self.editor.redo(),
-            "delete-line" => self.editor.delete_line(),
-            "duplicate-line" => self.editor.duplicate_line(),
-            "line-up" => self.editor.move_line(false),
-            "line-down" => self.editor.move_line(true),
-            "add-node" => self.add_node(false),
-            "add-subnode" => self.add_node(true),
-            "duplicate-node" => {
-                let Some(node) = self.editor.node() else {
-                    return;
-                };
-                self.edit_tree(|doc| doc.duplicate(node));
-            }
-            "node-properties" => self.edit_properties(),
-            "delete-node" => self.delete_node(),
-            "trash" => dialogs::trash(self),
-            "node-up" => self.move_node(Doc::move_up),
-            "node-down" => self.move_node(Doc::move_down),
-            "node-left" => self.move_node(Doc::move_left),
-            "node-right" => self.move_node(Doc::move_right),
-            "undo-move" => {
-                let current = self.editor.node();
-                self.edit_tree(|doc| Ok(doc.undo_move().or(current)));
-            }
-            "expand-all" => self.tree.expand_all(self),
-            "collapse-all" => self.tree.collapse_all(self),
-            "find" => self.find.open(self, false),
-            "replace" => self.find.open(self, true),
-            "find-all" => self.find.open_all(self),
-            "find-next" => self.find.step(self, true),
-            "find-previous" => self.find.step(self, false),
-            "find-names" | "jump" => dialogs::jump(self),
-            "toggle-tree" => self
-                .tree
-                .scroll
-                .set_visible(!self.tree.scroll.get_visible()),
-            "toggle-focus" => {
-                if self.editor.view.has_focus() {
-                    self.tree.scroll.set_visible(true);
-                    self.tree.focus();
-                } else {
-                    self.editor.view.grab_focus();
-                }
-            }
-            "toggle-wrap" => self.change_settings(|s| s.line_wrap = !s.line_wrap),
-            "toggle-line-numbers" => self.change_settings(|s| s.line_numbers = !s.line_numbers),
-            "theme-auto" => self.change_settings(|s| s.theme = "auto".into()),
-            "theme-light" => self.change_settings(|s| s.theme = "light".into()),
-            "theme-dark" => self.change_settings(|s| s.theme = "dark".into()),
-            "toggle-autosave" => {
-                self.change_settings(|s| s.autosave = !s.autosave);
-                if self.is_dirty() {
-                    self.changed();
-                }
-            }
-            "toggle-watch" => self.change_settings(|s| s.watch_file = !s.watch_file),
-            "toggle-toolbar" => self.change_settings(|s| s.toolbar = !s.toolbar),
-            "icons-stars" => self.change_settings(|s| s.tree_icons = config::TreeIcons::Stars),
-            "icons-type" => self.change_settings(|s| s.tree_icons = config::TreeIcons::Type),
-            "icons-none" => self.change_settings(|s| s.tree_icons = config::TreeIcons::None),
-            "zoom-in" => {
-                self.change_settings(|s| s.editor_font_size = (s.editor_font_size + 1).min(72))
-            }
-            "zoom-out" => self.change_settings(|s| {
-                s.editor_font_size = s.editor_font_size.saturating_sub(1).max(6)
-            }),
-            "zoom-reset" => self.change_settings(|s| {
-                s.editor_font_size = config::Settings::default().editor_font_size
-            }),
-            "open-config" => {
-                let uri = gio::File::for_path(config::config_dir()).uri();
-                if let Err(e) =
-                    gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
-                {
-                    self.error("Cannot open the settings folder", e);
-                }
-            }
-            "about" => dialogs::about(&self.window),
-            _ => unreachable!("action {name}"),
+        }
+        let watching = self.config.settings.watch_file;
+        if watching && self.next_check <= now {
+            self.next_check = now + CHECK_EVERY;
+            self.check_disk();
+        }
+        let next = [
+            self.autosave.map(|(due, _)| due),
+            self.recovery_due,
+            watching.then_some(self.next_check),
+        ];
+        if let Some(next) = next.into_iter().flatten().min() {
+            self.ctx
+                .request_repaint_after(next.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// Stops the cursor when idle: each blink draws the whole window.
+    fn blink(&mut self) {
+        let now = Instant::now();
+        if self.ctx.input(|i| !i.events.is_empty()) {
+            self.last_input = now;
+        }
+        let blink = self.last_input.elapsed() < BLINK_FOR;
+        if self.ctx.global_style().visuals.text_cursor.blink != blink {
+            self.ctx
+                .all_styles_mut(|s| s.visuals.text_cursor.blink = blink);
+        }
+    }
+
+    /// Looks for characters that our fonts lack, and then lets egui find
+    /// system fonts for them. That is slow to start, and rarely needed.
+    fn check_glyphs(&mut self) {
+        if self.fallback || self.glyphs_checked == self.editor.revision {
+            return;
+        }
+        let first = self.glyphs_checked == u64::MAX;
+        self.glyphs_checked = self.editor.revision;
+        let s = &self.config.settings;
+        let lacks = |text: &str, font: &egui::FontId| {
+            let unusual = |c: &char| *c > '\u{24f}' && !c.is_control();
+            !text.is_ascii()
+                && self
+                    .ctx
+                    .fonts_mut(|f| text.chars().filter(unusual).any(|c| !f.has_glyph(font, c)))
+        };
+        let names = || match self.doc.as_ref() {
+            Some(d) => d.walk().into_iter().map(|n| d.name(n)).collect(),
+            None => String::new(),
+        };
+        if lacks(self.editor.text(), &theme::editor_font(s))
+            || lacks(&self.path_shown, &theme::tree_font(s))
+            || (first && lacks(&names(), &theme::tree_font(s)))
+        {
+            self.fallback = true;
+            let fonts = egui_system_font_provider::SystemFontProvider::new();
+            self.ctx.add_font_provider(std::sync::Arc::new(fonts));
         }
     }
 }
 
-fn dialog_open() -> bool {
-    gtk::Window::list_toplevels()
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::Window>().ok())
-        .any(|w| w.is_modal() && w.is_visible())
+impl eframe::App for App {
+    /// Also called while the window is hidden. Nothing may be drawn here.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    fn tick(&mut self, ctx: &Context) {
+        if let Some(result) = self.picker.as_ref().and_then(Picker::result)
+            && let Some(picker) = self.picker.take()
+            && let Some(path) = result
+        {
+            self.picked(picker.pick, path);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            if !self.is_asking() {
+                self.leave_document(Then::Quit);
+            }
+            if !self.closing {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+        }
+        let system = self.system.as_ref();
+        if system.is_some_and(|s| s.is_dark() != self.system_dark) {
+            self.apply_settings();
+        }
+        self.timers();
+        self.check_tray();
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        self.blink();
+        self.handle_keys();
+        self.check_glyphs();
+        window::show(self, ui);
+        let ctx = ui.ctx().clone();
+        dialogs::show(self, &ctx);
+        self.keep_focus(&ctx);
+    }
+
+    /// egui takes the focus away on Escape and on a click elsewhere, for
+    /// example on the toolbar. Gives it back to the text or the tree,
+    /// whichever had it last, so that typing always goes somewhere.
+    fn keep_focus(&mut self, ctx: &Context) {
+        if self.editor.has_focus(ctx) {
+            self.tree_was_focused = false;
+        } else if ctx.memory(|m| m.has_focus(tree::id())) {
+            self.tree_was_focused = true;
+        } else if ctx.memory(|m| m.focused().is_none())
+            && !self.is_asking()
+            && !Popup::is_any_open(ctx)
+        {
+            let has_text = self.editor.node().is_some();
+            let wanted = if self.tree_visible && (self.tree_was_focused || !has_text) {
+                &mut self.tree.focus
+            } else if has_text {
+                &mut self.editor.focus
+            } else {
+                return;
+            };
+            *wanted = true;
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Whether to take the focus that was asked for. Behind a dialog, and in the
+/// frame after it closed, egui would take it away again.
+fn take_focus(ctx: &Context, wanted: &mut bool) -> bool {
+    ctx.memory(|m| m.top_modal_layer().is_none()) && std::mem::take(wanted)
 }
 
 /// The path with the home folder written as `~`.
-fn short_path(path: &Path) -> String {
-    match path.strip_prefix(glib::home_dir()) {
+pub fn short_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    match path.strip_prefix(&home) {
+        Ok(rest) if home.is_empty() => rest.display().to_string(),
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),

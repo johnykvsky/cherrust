@@ -1,11 +1,12 @@
 # cherrust
 
-A fast, plain text, hierarchical note taking app for Linux, written in Rust with GTK 4.
+A fast, plain text, hierarchical note taking app for Linux, written in Rust with
+[egui](https://github.com/emilk/egui).
 
 [![CI](https://github.com/johnykvsky/cherrust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/cherrust/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjohnykvsky%2Fcherrust%2Fmain%2FCargo.toml&query=%24.package.version&label=version&color=brightgreen)](CHANGELOG.md)
-![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange?logo=rust)
-![GUI](https://img.shields.io/badge/GUI-GTK%204-blue?logo=gtk)
+![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust)
+![GUI](https://img.shields.io/badge/GUI-egui-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 Inspired by [CherryTree](https://github.com/giuspen/cherrytree), but deliberately much smaller:
@@ -15,7 +16,7 @@ See [how the two differ](COMPARISON.md).
 
 ---
 
-![Screenshot](cherrust.jpg)
+![Screenshot](cherrust.png)
 
 ## Features
 - Tree of notes with drag and drop, a trash, tags, read only notes and right click menu
@@ -41,6 +42,9 @@ See [how the two differ](COMPARISON.md).
 
 The 5 000 note document is 60 MB.
 
+**These numbers are from cherrust 0.0.1, which used GTK 4.** They were not measured again since
+the move to egui. For what that changed, see [below](#gtk-and-egui).
+
 **How it was measured** (December 2026): cherrust 0.0.1 release build and CherryTree 1.7.2 from
 the distribution, on Manjaro Linux (Cinnamon, X11), AMD Ryzen 7 5800H. Medians of 10 alternating
 runs, with the same generated plain text content in `.crb` and `.ctb`, and a fresh temporary
@@ -53,18 +57,37 @@ CherryTree does far more than cherrust, so part of its cost pays for features le
 cherrust's own storage and search on the same 60 MB document (`make bench`): loading the tree
 5 ms, saving one changed note 0.3 ms, searching all notes about 65 ms.
 
+### GTK and egui
+
+cherrust 0.0.5 (GTK 4) and 0.1.0 (egui) on the same computer, X11, default settings, medians of 3
+runs (December 2026):
+
+| | GTK 4 | egui |
+|---|---|---|
+| Note is drawn after start | 279 ms | **97 ms** |
+| CPU time, first 2.5 s | 504 ms | **107 ms** |
+| Memory (PSS) | **37 MB** | 58 MB |
+| Memory (RSS) | **81 MB** | 175 MB |
+| Graphics memory | **0 MB** | 46 MB |
+| Key press to drawn, 10 KB note | 5.5 ms | 4.6 ms |
+| Key press to drawn, 1 MB note | **5.3 ms** | 14.6 ms |
+| CPU time, 2 s of scrolling, 10 KB note | 317 ms | 303 ms |
+| CPU time, 2 s of scrolling, 1 MB note | **331 ms** | 1059 ms |
+
+It starts faster and needs fewer libraries, but uses more memory and is slower in very large notes.
+
 ## Build and install
 
-Needs Rust 1.92 or newer, GTK 4.12+, GtkSourceView 5 and SQLite. Developed and tested on
-Manjaro only; the package names for other distributions are a guide.
+Needs Rust 1.95 or newer and SQLite, and OpenGL to run. Developed and tested on Manjaro with X11
+only; the package names for other distributions are a guide.
 
 ```sh
 # Arch / Manjaro
-sudo pacman -S --needed rust gtk4 gtksourceview5 sqlite base-devel
+sudo pacman -S --needed rust sqlite base-devel
 # Debian / Ubuntu (use rustup if the packaged Rust is too old)
-sudo apt install build-essential libgtk-4-dev libgtksourceview-5-dev libsqlite3-dev
+sudo apt install build-essential pkg-config libsqlite3-dev
 # Fedora
-sudo dnf install rust cargo gcc make gtk4-devel gtksourceview5-devel sqlite-devel
+sudo dnf install rust cargo gcc make pkgconf-pkg-config sqlite-devel
 ```
 
 ```sh
@@ -74,6 +97,9 @@ make check                  # clippy and tests
 make install                # to ~/.local: app, icon, menu entry, .crb file type
 make                        # list all targets
 ```
+
+File choosers come from the desktop portal, which needs `xdg-desktop-portal` and the backend of
+your desktop. Most desktops install both.
 
 ## Using it
 - Save with the Save button or Ctrl+S. With `"autosave": true` (off by default) changes are also
@@ -94,7 +120,7 @@ make                        # list all targets
 - With `"minimize_to_tray": true`, Esc hides the window and the app keeps running. Click the tray
   icon to bring it back. Unsaved changes stay unsaved, unless autosave is on. The close button and
   Ctrl+Q still quit. Without a system tray (GNOME needs the AppIndicator extension), Esc closes the
-  app as usual.
+  app as usual. Wayland cannot hide windows, so with this setting the app runs through XWayland.
 - Before the first write after opening, the previous version is copied to `notes.crb~`.
 - Deleted notes stay in the trash until it is emptied. That erases their text from the file at the
   next save; backups still have it.

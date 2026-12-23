@@ -1,142 +1,88 @@
 //! Crash recovery: with autosave off, unsaved changes are noted on disk.
 
-use super::{App, dialogs};
-use cherrust::core::doc::{Doc, Found, ROOT, Recovery};
-use gtk4::glib;
+use super::App;
+use super::dialogs::Answer;
+use cherrust::core::doc::{Doc, Found, ROOT};
 use std::path::Path;
-use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How soon unsaved changes reach the recovery file.
-const DELAY: Duration = Duration::from_secs(5);
+const RECOVERY_DELAY: Duration = Duration::from_secs(5);
 
 impl App {
-    pub(super) fn schedule_recovery(self: &Rc<Self>) {
-        if self.recovery.borrow().is_some() {
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        let source = glib::timeout_add_local_once(DELAY, move || {
-            let Some(app) = weak.upgrade() else { return };
-            app.recovery.take();
-            app.sync();
-            if let Some(Err(e)) = app.doc.borrow_mut().as_mut().map(Doc::write_recovery) {
-                eprintln!("cannot write the recovery file: {e}");
-            }
-        });
-        self.recovery.replace(Some(source));
-    }
-
-    pub(super) fn cancel_recovery(&self) {
-        if let Some(source) = self.recovery.take() {
-            source.remove();
-        }
+    pub(super) fn schedule_recovery(&mut self) {
+        self.recovery_due
+            .get_or_insert_with(|| Instant::now() + RECOVERY_DELAY);
     }
 
     /// The unsaved changes are no longer wanted.
-    pub(super) fn discard_recovery(&self) {
-        self.cancel_recovery();
-        if let Some(doc) = self.doc.borrow_mut().as_mut() {
+    pub(super) fn discard_recovery(&mut self) {
+        self.recovery_due = None;
+        if let Some(doc) = self.doc.as_mut() {
             doc.remove_recovery();
         }
     }
 
-    /// Offers the changes that were not saved when the app last stopped.
-    pub(super) fn offer_recovery(self: &Rc<Self>) {
-        let found = match self.doc.borrow().as_ref() {
-            Some(doc) => doc.find_recovery(),
-            None => return,
-        };
-        match found {
-            Found::Nothing => {}
-            Found::Unusable(kept) => {
+    pub(super) fn offer_recovery(&mut self) {
+        match self.doc.as_ref().map(Doc::find_recovery) {
+            None | Some(Found::Nothing) => {}
+            Some(Found::Unusable(kept)) => {
                 let detail = format!(
                     "The document has changed since they were made. You can add their texts as new \
                      notes, now or later with File → Import Recovered Notes. They are kept in {}",
                     kept.display()
                 );
-                let app = self.clone();
-                dialogs::ask(
-                    &self.window,
+                self.ask(
                     "Unsaved changes could not be restored",
-                    &detail,
-                    &["Later", "Add as New Notes"],
-                    move |answer| {
-                        if answer == 1 {
-                            app.import_recovery(&kept);
-                        }
-                        app.offer_recovery();
-                    },
+                    detail,
+                    vec![
+                        ("Later", Answer::OfferNext),
+                        ("Add as New Notes", Answer::Import(kept)),
+                    ],
+                    1,
                 );
             }
-            Found::Changes(changes) => {
-                let app = self.clone();
-                dialogs::choose(
-                    &self.window,
+            Some(Found::Changes(changes)) => {
+                self.recovery = Some(changes);
+                self.ask(
                     "Restore unsaved changes?",
                     "cherrust stopped before these changes were saved.",
-                    &["Restore", "Discard"],
+                    vec![
+                        ("Restore", Answer::Restore),
+                        ("Discard", Answer::DiscardFound),
+                    ],
                     0,
-                    move |answer| {
-                        if answer == 1 {
-                            changes.discard();
-                            // Another window may have left changes too.
-                            app.offer_recovery();
-                        } else {
-                            app.restore(changes);
-                        }
-                    },
                 );
             }
         }
     }
 
-    /// Asks for a recovery file that was set aside, and imports it.
-    pub(super) fn choose_recovery(self: &Rc<Self>) {
-        let Some(path) = self.with_doc(|d| d.path().to_path_buf()) else {
+    pub(super) fn restore(&mut self) {
+        let (Some(changes), Some(mut doc)) = (self.recovery.take(), self.doc.take()) else {
             return;
         };
-        let app = self.clone();
-        dialogs::open_recovery(&self.window, path.parent(), move |file| {
-            app.import_recovery(&file)
-        });
+        doc.apply_recovery(changes);
+        let expanded = std::mem::take(&mut self.tree.expanded);
+        let selected = self.editor.node();
+        self.load(doc, expanded, selected);
+        self.focus_note();
+        self.changed();
     }
 
-    /// Adds the texts of a recovery file as new notes.
-    pub(super) fn import_recovery(self: &Rc<Self>, file: &Path) {
+    pub(super) fn import_recovery(&mut self, file: &Path) {
         self.sync();
-        match self.with_doc_mut(|d| d.import_recovery(file)) {
-            Some(Ok(0)) => dialogs::message(
-                &self.window,
+        match self.doc.as_mut().map(|d| d.import_recovery(file)) {
+            Some(Ok(0)) => self.message(
                 "Nothing to import",
                 "The file has no changed texts, only changes to the tree.",
             ),
             Some(Ok(_)) => {
-                let added = self.with_doc(|d| d.children(ROOT).last().copied());
-                self.tree.refresh(self, added.flatten());
+                let added = self.doc.as_ref().and_then(|d| d.children(ROOT).last());
+                self.refresh_tree(added.copied());
                 self.changed();
-                self.update_title();
             }
             Some(Err(e)) => self.error("Cannot import the recovered notes", e),
             None => {}
         }
-    }
-
-    pub(super) fn restore(self: &Rc<Self>, changes: Recovery) {
-        let expanded = self.tree.expanded().into_iter().collect();
-        let selected = self.editor.node();
-        self.editor.reset();
-        let select = match self.doc.borrow_mut().as_mut() {
-            Some(doc) => {
-                doc.apply_recovery(changes);
-                selected
-                    .filter(|&n| doc.exists(n))
-                    .or_else(|| doc.children(ROOT).first().copied())
-            }
-            None => return,
-        };
-        self.tree.load(self, expanded, select);
-        self.update_title();
-        self.changed();
     }
 }

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.0
+
+### Changed
+- The interface uses egui instead of GTK 4 and GtkSourceView. The window appears about three times
+  sooner, and building needs no GTK packages. It uses more memory, and typing and scrolling in notes
+  of about 1 MB are slower. Documents, settings, themes and shortcuts stay the same.
+- File choosers come from the desktop portal.
+- With `minimize_to_tray` on Wayland, the app runs through XWayland, because Wayland cannot hide
+  windows.
+- Needs Rust 1.95.
+
+### Removed
+- Alt+letter no longer opens the menus.
+- A tab character is always `tab_width` spaces wide, instead of reaching to the next tab stop.
+- Bitmap fonts are not used. Characters that only such fonts have are shown as boxes.
+
 ## 0.0.5
 
 ### Added

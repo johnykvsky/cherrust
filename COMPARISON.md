@@ -8,7 +8,7 @@
 
 | Area | cherrust | CherryTree |
 |---|---|---|
-| **Language & UI toolkit** | Rust, GTK 4, GtkSourceView 5 | C++, GTKmm 3, GtkSourceView 3/4 |
+| **Language & UI toolkit** | Rust, egui | C++, GTKmm 3, GtkSourceView 3/4 |
 | **Platforms** | Linux | Linux, Windows, macOS |
 | **License** | MIT | GPLv3 |
 | **Note types** | Plain text (`text`), `markdown`, `json` | Rich text, plain text, and dozens of syntax-highlighted code types |
@@ -21,7 +21,7 @@
 | **Shared / mirrored nodes** | Not supported (every node is independent) | Supported (`master_id` shared nodes) |
 | **Configuration** | JSON files (`settings.json`, `themes/*.json`) | GUI Preferences dialog + `config.cfg` |
 | **Import / Export** | Export to `.txt`, `.md`, `.json`; external `.ctb` converter script | Built-in import/export for HTML, PDF, Markdown, Plain Text, Zim, Tomboy, Leo, etc. |
-| **5 000-note startup (60 MB)** | ~274 ms, 1 process (~76 MB RSS) | ~1 180 ms, 4 processes (~116 MB RSS) |
+| **5 000-note startup (60 MB)**, cherrust 0.0.1 with GTK 4 | ~274 ms, 1 process (~76 MB RSS) | ~1 180 ms, 4 processes (~116 MB RSS) |
 
 ---
 
@@ -79,7 +79,7 @@
 
 ## 6. Performance and Architecture
 
-- Built in **Rust** with **GTK 4** (defaulting to the Cairo GSK renderer to avoid GPU/GL/Vulkan initialization overhead for a pure text interface).
+- Built in **Rust** with **egui**, drawn with OpenGL. Until 0.0.5 it used GTK 4; the numbers here were measured with that version, 0.0.1. The [README](README.md#gtk-and-egui) shows what the move changed.
 - Startup time stays roughly constant (~274–282 ms) whether opening 10 notes or 5 000 notes (60 MB), whereas CherryTree's startup scales with document size (~348 ms for 10 notes vs. ~1 180 ms for 5 000 notes).
 - Runs in a single process with fewer threads and lower memory usage, largely because features like rich text, embedded media, spellcheck, and syntax highlighting are omitted by design.
 

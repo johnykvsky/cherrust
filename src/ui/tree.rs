@@ -1,445 +1,336 @@
-//! The node tree: a GtkListView, which only builds the visible rows.
+//! The node tree. Only the visible rows are drawn.
 
-use super::{App, gtk};
-use cherrust::core::config::TreeIcons;
-use cherrust::core::doc::{Kind, ROOT};
-use gtk::{gdk, gio, glib, prelude::*};
-use std::cell::{Cell, RefCell};
+use super::App;
+use super::theme;
+use cherrust::core::config::{Settings, TreeIcons};
+use cherrust::core::doc::{Doc, Kind, ROOT};
+use eframe::egui::{
+    Align2, EventFilter, Id, Key, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
+    vec2,
+};
 use std::collections::HashSet;
-use std::rc::Rc;
 
+#[derive(Default)]
 pub struct Tree {
-    pub scroll: gtk::ScrolledWindow,
-    view: gtk::ListView,
-    selection: gtk::SingleSelection,
-    model: RefCell<Option<gtk::TreeListModel>>,
-    expanded: RefCell<HashSet<i64>>,
-    /// Set while the model is rebuilt, to ignore selection changes.
-    loading: Cell<bool>,
-    icons: Cell<TreeIcons>,
+    /// Includes nodes hidden in collapsed branches.
+    pub expanded: HashSet<i64>,
+    /// Visible nodes with their depth.
+    rows: Vec<(i64, usize)>,
+    pub focus: bool,
+    /// Scroll to this node in the next frame.
+    reveal: Option<i64>,
 }
 
-fn id_of(object: &glib::Object) -> i64 {
-    object
-        .downcast_ref::<glib::BoxedAnyObject>()
-        .map_or(ROOT, |o| *o.borrow::<i64>())
-}
-
-fn store(app: &App, parent: i64) -> gio::ListStore {
-    let store = gio::ListStore::new::<glib::BoxedAnyObject>();
-    if let Some(doc) = app.doc.borrow().as_ref() {
-        let items: Vec<glib::BoxedAnyObject> = doc
-            .children(parent)
-            .iter()
-            .map(|&id| glib::BoxedAnyObject::new(id))
-            .collect();
-        store.extend_from_slice(&items);
-    }
-    store
+pub fn id() -> Id {
+    Id::unique("tree")
 }
 
 impl Tree {
-    pub fn new() -> Tree {
-        let selection = gtk::SingleSelection::new(None::<gio::ListModel>);
-        let view = gtk::ListView::new(Some(selection.clone()), None::<gtk::ListItemFactory>);
-        view.add_css_class("tree");
-        let scroll = gtk::ScrolledWindow::builder()
-            .child(&view)
-            .width_request(120)
-            .build();
-        Tree {
-            scroll,
-            view,
-            selection,
-            model: Default::default(),
-            expanded: Default::default(),
-            loading: Cell::new(false),
-            icons: Default::default(),
+    /// Lists the visible rows again, after the tree or `expanded` changed.
+    pub fn rebuild(&mut self, doc: Option<&Doc>) {
+        self.rows.clear();
+        let Some(doc) = doc else { return };
+        let mut stack: Vec<_> = doc.children(ROOT).iter().rev().map(|&n| (n, 0)).collect();
+        while let Some((node, depth)) = stack.pop() {
+            self.rows.push((node, depth));
+            if self.expanded.contains(&node) {
+                stack.extend(doc.children(node).iter().rev().map(|&n| (n, depth + 1)));
+            }
         }
     }
 
-    /// Sets the icon style. True when it changed, and the rows then need a
-    /// refresh.
-    pub fn set_icons(&self, icons: TreeIcons) -> bool {
-        self.icons.replace(icons) != icons && self.model.borrow().is_some()
+    /// Makes a node visible.
+    pub fn reveal(&mut self, doc: &Doc, node: i64) {
+        let mut up = doc.parent(node);
+        while up != ROOT {
+            self.expanded.insert(up);
+            up = doc.parent(up);
+        }
+        self.rebuild(Some(doc));
+        self.reveal = Some(node);
     }
 
-    /// Ids of expanded nodes, including ones hidden in collapsed branches.
-    pub fn expanded(&self) -> Vec<i64> {
-        self.capture();
-        self.expanded.borrow().iter().copied().collect()
+    fn index(&self, node: Option<i64>) -> Option<usize> {
+        self.rows.iter().position(|&(n, _)| Some(n) == node)
     }
+}
 
-    fn rows(&self) -> impl Iterator<Item = (u32, gtk::TreeListRow)> + '_ {
-        let model = self.model.borrow().clone();
-        (0..).map_while(move |i| Some((i, model.as_ref()?.row(i)?)))
+enum Act {
+    Select(i64),
+    Toggle(i64),
+    Edit,
+    Run(&'static str),
+    /// Moved node, node under it, and where in the row it was dropped.
+    Drop(i64, i64, f32),
+}
+
+const MENU: &[&[(&str, &str)]] = &[
+    &[("Rename / Properties…", "node-properties")],
+    &[
+        ("Add Node…", "add-node"),
+        ("Add Subnode…", "add-subnode"),
+        ("Duplicate Node", "duplicate-node"),
+        ("Delete Node", "delete-node"),
+    ],
+    &[
+        ("Export Node…", "export-node"),
+        ("Export with Subnodes…", "export-subtree"),
+    ],
+];
+
+fn icon(doc: &Doc, node: i64, style: TreeIcons) -> &'static str {
+    match style {
+        TreeIcons::Stars if doc.children(node).is_empty() => "☆",
+        TreeIcons::Stars => "★",
+        TreeIcons::Type => match doc.get(node).map(|p| p.kind).unwrap_or_default() {
+            Kind::Text => "≡",
+            Kind::Markdown => "M",
+            Kind::Json => "{}",
+        },
+        TreeIcons::None => "",
     }
+}
 
-    fn capture(&self) {
-        let mut expanded = self.expanded.borrow_mut();
-        for (_, row) in self.rows() {
-            let Some(item) = row.item() else { continue };
-            if row.is_expanded() {
-                expanded.insert(id_of(&item));
+pub fn row_height(ui: &Ui, s: &Settings) -> f32 {
+    let font = theme::tree_font(s);
+    ui.fonts_mut(|f| f.row_height(&font)).ceil() + 2.0 * s.tree_row_spacing.min(30) as f32
+}
+
+pub fn show(app: &mut App, ui: &mut Ui) {
+    let mut acts = Vec::new();
+    keys(app, ui, &mut acts);
+    let c = app.colors;
+    let s = &app.config.settings;
+    let font = theme::tree_font(s);
+    let height = row_height(ui, s);
+    let selected = app.editor.node();
+    let focused = ui.memory(|m| m.has_focus(id()));
+    ui.spacing_mut().item_spacing.y = 0.0;
+
+    let mut area = ScrollArea::vertical().auto_shrink(false);
+    if let Some(i) = app.tree.reveal.take().and_then(|n| app.tree.index(Some(n))) {
+        // Only when it is out of view.
+        let view = ui.available_height();
+        let at = i as f32 * height;
+        let last = app.tree_scroll;
+        if at < last || at + height > last + view {
+            area = area.vertical_scroll_offset((at - view / 2.0).max(0.0));
+        }
+    }
+    let Some(doc) = app.doc.as_ref() else { return };
+    let rows = &app.tree.rows;
+    let output = area.show_rows(ui, height, rows.len(), |ui, range| {
+        for &(node, depth) in &rows[range] {
+            let size = vec2(ui.available_width(), height);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let response = ui.interact(rect, id().with(node), Sense::click_and_drag());
+            let painter = ui.painter();
+            let color = if Some(node) == selected {
+                painter.rect_filled(rect, 0.0, c.selection_bg);
+                if focused {
+                    let line = Stroke::new(1.0, c.selection_fg.gamma_multiply(0.6));
+                    painter.rect_stroke(rect, 0.0, line, StrokeKind::Inside);
+                }
+                c.selection_fg
             } else {
-                expanded.remove(&id_of(&item));
-            }
-        }
-    }
-
-    fn build(&self, app: &Rc<App>, select: Option<i64>) {
-        self.loading.set(true);
-        let root = store(app, ROOT);
-        let weak = Rc::downgrade(app);
-        let model = gtk::TreeListModel::new(root, false, false, move |item| {
-            let app = weak.upgrade()?;
-            let children = store(&app, id_of(item));
-            (children.n_items() > 0).then(|| children.upcast())
-        });
-        self.model.replace(Some(model.clone()));
-
-        // Make sure the selected node is visible.
-        if let (Some(id), Some(doc)) = (select, app.doc.borrow().as_ref()) {
-            let mut up = doc.parent(id);
-            while up != ROOT {
-                self.expanded.borrow_mut().insert(up);
-                up = doc.parent(up);
-            }
-        }
-        // Expanding a row inserts its children after it, so one pass is enough.
-        let wanted = self.expanded.borrow().clone();
-        let mut i = 0;
-        let mut position = None;
-        while let Some(row) = model.row(i) {
-            if let Some(id) = row.item().map(|o| id_of(&o)) {
-                if wanted.contains(&id) {
-                    row.set_expanded(true);
+                if response.hovered() {
+                    painter.rect_filled(rect, 0.0, c.tree_fg.gamma_multiply(0.06));
                 }
-                if Some(id) == select {
-                    position = Some(i);
-                }
-            }
-            i += 1;
-        }
-        self.selection.set_model(Some(&model));
-        if let Some(position) = position {
-            self.selection.set_selected(position);
-            self.view
-                .scroll_to(position, gtk::ListScrollFlags::NONE, None);
-        }
-        self.loading.set(false);
-        app.show_node(self.selected());
-    }
+                c.tree_fg
+            };
 
-    /// Shows a newly opened document.
-    pub fn load(&self, app: &Rc<App>, expanded: HashSet<i64>, select: Option<i64>) {
-        self.model.replace(None);
-        self.expanded.replace(expanded);
-        self.build(app, select);
-    }
-
-    /// Rebuilds after the tree changed.
-    pub fn refresh(&self, app: &Rc<App>, select: Option<i64>) {
-        self.capture();
-        self.build(app, select);
-    }
-
-    pub fn expand_all(&self, app: &Rc<App>) {
-        let all = app
-            .doc
-            .borrow()
-            .as_ref()
-            .map(|d| d.walk())
-            .unwrap_or_default();
-        let selected = self.selected();
-        self.expanded.replace(all.into_iter().collect());
-        self.build(app, selected);
-    }
-
-    pub fn collapse_all(&self, app: &Rc<App>) {
-        let top = app.doc.borrow().as_ref().and_then(|d| {
-            let mut id = self.selected()?;
-            while d.parent(id) != ROOT {
-                id = d.parent(id);
-            }
-            Some(id)
-        });
-        self.expanded.borrow_mut().clear();
-        self.build(app, top);
-    }
-
-    pub fn selected(&self) -> Option<i64> {
-        let row = self
-            .selection
-            .selected_item()?
-            .downcast::<gtk::TreeListRow>()
-            .ok()?;
-        row.item().map(|o| id_of(&o))
-    }
-
-    /// Expands the way to a node and selects it.
-    pub fn select(&self, app: &Rc<App>, id: i64) {
-        let found = self
-            .rows()
-            .find(|(_, r)| r.item().is_some_and(|o| id_of(&o) == id));
-        match found {
-            Some((i, _)) => {
-                self.selection.set_selected(i);
-                self.view.scroll_to(i, gtk::ListScrollFlags::NONE, None);
-                app.show_node(Some(id));
-            }
-            None => self.refresh(app, Some(id)),
-        }
-    }
-
-    pub fn focus(&self) {
-        let position = self.selection.selected();
-        if position != gtk::INVALID_LIST_POSITION {
-            self.view
-                .scroll_to(position, gtk::ListScrollFlags::FOCUS, None);
-        }
-        self.view.grab_focus();
-    }
-}
-
-/// The node whose row is at this point of the tree view.
-fn node_at(view: &gtk::ListView, x: f64, y: f64) -> Option<i64> {
-    let mut widget = view.pick(x, y, gtk::PickFlags::DEFAULT);
-    // The click may hit the row beside its expander: look inside the row.
-    while let Some(w) = widget.filter(|w| w != view.upcast_ref::<gtk::Widget>()) {
-        let expander = w.clone().downcast::<gtk::TreeExpander>().ok();
-        let expander = expander.or_else(|| w.first_child().and_downcast::<gtk::TreeExpander>());
-        if let Some(row) = expander.and_then(|e| e.list_row()) {
-            return row.item().map(|o| id_of(&o));
-        }
-        widget = w.parent();
-    }
-    None
-}
-
-/// The right click menu. It acts on the selected node.
-fn context_menu(app: &Rc<App>) {
-    let menu = gio::Menu::new();
-    for group in [
-        &[("_Rename / Properties…", "node-properties")][..],
-        &[
-            ("Add _Node…", "add-node"),
-            ("Add _Subnode…", "add-subnode"),
-            ("_Duplicate Node", "duplicate-node"),
-            ("De_lete Node", "delete-node"),
-        ],
-        &[
-            ("_Export Node…", "export-node"),
-            ("Export with S_ubnodes…", "export-subtree"),
-        ],
-    ] {
-        let section = gio::Menu::new();
-        for (label, action) in group {
-            section.append(Some(label), Some(&format!("win.{action}")));
-        }
-        menu.append_section(None, &section);
-    }
-    let popover = gtk::PopoverMenu::from_model(Some(&menu));
-    popover.set_has_arrow(false);
-    popover.set_halign(gtk::Align::Start);
-    popover.set_parent(&app.tree.view);
-    app.tree.view.connect_destroy(glib::clone!(
-        #[weak]
-        popover,
-        move |_| popover.unparent()
-    ));
-
-    let click = gtk::GestureClick::builder()
-        .button(gdk::BUTTON_SECONDARY)
-        .build();
-    click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let weak = Rc::downgrade(app);
-    click.connect_pressed(move |gesture, _, x, y| {
-        let Some(app) = weak.upgrade() else { return };
-        gesture.set_state(gtk::EventSequenceState::Claimed);
-        if let Some(id) = node_at(&app.tree.view, x, y) {
-            app.tree.select(&app, id);
-        }
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover.popup();
-    });
-    app.tree.view.add_controller(click);
-}
-
-pub fn connect(app: &Rc<App>) {
-    context_menu(app);
-    let factory = gtk::SignalListItemFactory::new();
-    let weak = Rc::downgrade(app);
-    factory.connect_setup(move |_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        let icon = gtk::Label::builder().width_chars(2).build();
-        icon.add_css_class("node-icon");
-        let label = gtk::Label::builder().xalign(0.0).hexpand(true).build();
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        content.append(&icon);
-        content.append(&label);
-        let expander = gtk::TreeExpander::builder().child(&content).build();
-        item.set_child(Some(&expander));
-
-        let source = gtk::DragSource::builder()
-            .actions(gdk::DragAction::MOVE)
-            .build();
-        source.connect_prepare(glib::clone!(
-            #[weak]
-            item,
-            #[upgrade_or]
-            None,
-            move |_, _, _| {
-                let row = item.item()?.downcast::<gtk::TreeListRow>().ok()?;
-                Some(gdk::ContentProvider::for_value(
-                    &id_of(&row.item()?).to_value(),
-                ))
-            }
-        ));
-        expander.add_controller(source);
-
-        // Drop on the upper or lower quarter places beside, else inside.
-        let target = gtk::DropTarget::new(i64::static_type(), gdk::DragAction::MOVE);
-        let weak = weak.clone();
-        target.connect_drop(glib::clone!(
-            #[weak]
-            item,
-            #[weak]
-            expander,
-            #[upgrade_or]
-            false,
-            move |_, value, _, y| {
-                let (Some(app), Ok(moved)) = (weak.upgrade(), value.get::<i64>()) else {
-                    return false;
+            let x = rect.left() + 6.0 + depth as f32 * 16.0;
+            let y = rect.center().y;
+            let arrow = Rect::from_center_size(pos2(x + 7.0, y), vec2(18.0, height));
+            if !doc.children(node).is_empty() {
+                let (h, w) = (3.0, 5.0);
+                let at = |dx, dy| pos2(x + 7.0 + dx, y + dy);
+                let points = if app.tree.expanded.contains(&node) {
+                    vec![at(-w, -h), at(w, -h), at(0.0, h)]
+                } else {
+                    vec![at(-h, -w), at(h, 0.0), at(-h, w)]
                 };
-                let Some(over) = item
-                    .item()
-                    .and_downcast::<gtk::TreeListRow>()
-                    .and_then(|r| r.item())
-                    .map(|o| id_of(&o))
-                else {
-                    return false;
-                };
-                let part = y / f64::from(expander.height().max(1));
-                // Rebuild after the drop has finished with these widgets.
-                glib::idle_add_local_once(move || {
-                    app.edit_tree(|doc| {
-                        if over != moved {
-                            let parent = doc.parent(over);
-                            let index = doc
-                                .children(parent)
-                                .iter()
-                                .position(|&n| n == over)
-                                .unwrap_or(0);
-                            if part < 0.25 {
-                                doc.move_to(moved, parent, index);
-                            } else if part > 0.75 {
-                                doc.move_to(moved, parent, index + 1);
-                            } else {
-                                doc.move_to(moved, over, usize::MAX);
-                            }
-                        }
-                        Ok(Some(moved))
-                    });
+                painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+            }
+            let mut text_x = x + 20.0;
+            if s.tree_icons != TreeIcons::None {
+                painter.text(
+                    pos2(text_x + 8.0, y),
+                    Align2::CENTER_CENTER,
+                    icon(doc, node, s.tree_icons),
+                    font.clone(),
+                    color.gamma_multiply(0.65),
+                );
+                text_x += 24.0;
+            }
+            painter.text(
+                pos2(text_x, y),
+                Align2::LEFT_CENTER,
+                doc.name(node),
+                font.clone(),
+                color,
+            );
+
+            let on_arrow = response
+                .interact_pointer_pos()
+                .is_some_and(|p| arrow.contains(p));
+            if response.clicked() || response.secondary_clicked() {
+                let toggle = on_arrow && response.clicked() && !doc.children(node).is_empty();
+                acts.push(if toggle {
+                    Act::Toggle(node)
+                } else {
+                    Act::Select(node)
                 });
-                true
             }
-        ));
-        expander.add_controller(target);
-    });
-    let weak = Rc::downgrade(app);
-    factory.connect_bind(move |_, item| {
-        let Some(app) = weak.upgrade() else { return };
-        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        let Some(row) = item.item().and_downcast::<gtk::TreeListRow>() else {
-            return;
-        };
-        let Some(expander) = item.child().and_downcast::<gtk::TreeExpander>() else {
-            return;
-        };
-        expander.set_list_row(Some(&row));
-        let Some(icon) = expander
-            .child()
-            .and_then(|c| c.first_child())
-            .and_downcast::<gtk::Label>()
-        else {
-            return;
-        };
-        let Some(label) = icon.next_sibling().and_downcast::<gtk::Label>() else {
-            return;
-        };
-        let id = row.item().map_or(ROOT, |o| id_of(&o));
-        if let Some(doc) = app.doc.borrow().as_ref() {
-            label.set_text(doc.name(id));
-            let style = app.tree.icons.get();
-            icon.set_visible(style != TreeIcons::None);
-            icon.set_text(match style {
-                TreeIcons::Stars if doc.children(id).is_empty() => "☆",
-                TreeIcons::Stars => "★",
-                TreeIcons::Type => match doc.get(id).map(|p| p.kind).unwrap_or_default() {
-                    Kind::Text => "≡",
-                    Kind::Markdown => "M",
-                    Kind::Json => "{}",
-                },
-                TreeIcons::None => "",
+            if response.double_clicked() && !on_arrow {
+                acts.push(Act::Edit);
+            }
+
+            response.dnd_set_drag_payload(node);
+            let part = |ui: &Ui| {
+                ui.input(|i| i.pointer.interact_pos())
+                    .map_or(0.5, |p| (p.y - rect.top()) / height)
+            };
+            if response
+                .dnd_hover_payload::<i64>()
+                .is_some_and(|n| *n != node)
+            {
+                let line = Stroke::new(2.0, c.selection_bg);
+                match part(ui) {
+                    p if p < 0.25 => painter.hline(rect.x_range(), rect.top(), line),
+                    p if p > 0.75 => painter.hline(rect.x_range(), rect.bottom(), line),
+                    _ => painter.rect_stroke(rect, 0.0, line, StrokeKind::Inside),
+                };
+            }
+            if let Some(moved) = response.dnd_release_payload::<i64>() {
+                acts.push(Act::Drop(*moved, node, part(ui)));
+            }
+
+            response.context_menu(|ui| {
+                for (i, group) in MENU.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    for &(label, action) in *group {
+                        if ui.button(label).clicked() {
+                            acts.push(Act::Run(action));
+                        }
+                    }
+                }
             });
         }
     });
-    app.tree.view.set_factory(Some(&factory));
+    app.tree_scroll = output.state.clamped_offset().y;
+    for act in acts {
+        run(app, ui, act);
+    }
+}
 
-    let weak = Rc::downgrade(app);
-    app.tree.selection.connect_selected_item_notify(move |_| {
-        let Some(app) = weak.upgrade() else { return };
-        if !app.tree.loading.get() {
-            app.show_node(app.tree.selected());
+fn run(app: &mut App, ui: &Ui, act: Act) {
+    match act {
+        Act::Select(node) => {
+            app.show_node(Some(node));
+            app.tree.focus = true;
         }
-    });
-    let weak = Rc::downgrade(app);
-    app.tree.view.connect_activate(move |_, _| {
-        if let Some(app) = weak.upgrade() {
-            app.editor.view.grab_focus();
-        }
-    });
-
-    // Delete, undo of a move, and left/right to collapse and expand.
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let weak = Rc::downgrade(app);
-    keys.connect_key_pressed(move |_, key, _, modifiers| {
-        let Some(app) = weak.upgrade() else {
-            return glib::Propagation::Proceed;
-        };
-        // In the tree, the editor's undo key takes back the last move.
-        let undo = gtk::accelerator_parse(app.config.borrow().settings.shortcut("undo"));
-        let mask = gtk::accelerator_get_default_mod_mask();
-        if undo.is_some_and(|(k, m)| key.to_lower() == k && modifiers & mask == m) {
-            app.run_action("undo-move");
-            app.tree.focus();
-            return glib::Propagation::Stop;
-        }
-        let held = gdk::ModifierType::CONTROL_MASK
-            | gdk::ModifierType::ALT_MASK
-            | gdk::ModifierType::SHIFT_MASK;
-        if modifiers.intersects(held) {
-            return glib::Propagation::Proceed;
-        }
-        let row = app
-            .tree
-            .selection
-            .selected_item()
-            .and_downcast::<gtk::TreeListRow>();
-        match (key, row) {
-            (gdk::Key::Delete, _) => app.delete_node(),
-            (gdk::Key::Right, Some(row)) => row.set_expanded(true),
-            (gdk::Key::Left, Some(row)) if row.is_expanded() => row.set_expanded(false),
-            (gdk::Key::Left, Some(row)) => {
-                if let Some(parent) = row.parent().and_then(|p| p.item()) {
-                    app.tree.select(&app, id_of(&parent));
-                }
+        Act::Toggle(node) => {
+            if !app.tree.expanded.remove(&node) {
+                app.tree.expanded.insert(node);
             }
-            _ => return glib::Propagation::Proceed,
+            app.tree.rebuild(app.doc.as_ref());
         }
-        glib::Propagation::Stop
-    });
-    app.tree.view.add_controller(keys);
+        Act::Edit => app.editor.focus = true,
+        Act::Run(action) => app.run(action),
+        Act::Drop(moved, over, part) => {
+            // So that the undo key takes back the move.
+            app.tree.focus = true;
+            if over != moved {
+                app.edit_tree(|doc| {
+                    let parent = doc.parent(over);
+                    let siblings = doc.children(parent);
+                    let index = siblings.iter().position(|&n| n == over).unwrap_or(0);
+                    // The upper or lower quarter places beside, else inside.
+                    if part < 0.25 {
+                        doc.move_to(moved, parent, index);
+                    } else if part > 0.75 {
+                        doc.move_to(moved, parent, index + 1);
+                    } else {
+                        doc.move_to(moved, over, usize::MAX);
+                    }
+                    Ok(Some(moved))
+                });
+            }
+        }
+    }
+    ui.ctx().request_repaint();
+}
+
+fn keys(app: &mut App, ui: &mut Ui, acts: &mut Vec<Act>) {
+    let id = id();
+    ui.interact(ui.max_rect(), id, Sense::focusable_noninteractive());
+    if super::take_focus(ui.ctx(), &mut app.tree.focus) {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    if !ui.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    // Keep the arrows and Tab from moving the focus.
+    let filter = EventFilter {
+        tab: true,
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        escape: false,
+    };
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+    if app.is_asking() {
+        return;
+    }
+    let rows = &app.tree.rows;
+    let Some(last) = rows.len().checked_sub(1) else {
+        return;
+    };
+    let selected = app.editor.node();
+    let i = app.tree.index(selected);
+    let page = ((ui.available_height() / row_height(ui, &app.config.settings)) as usize).max(2) - 1;
+    let pressed = |key| ui.input_mut(|i| i.consume_key(Default::default(), key));
+    let at = i.unwrap_or(0);
+    let target = if pressed(Key::ArrowDown) {
+        Some(i.map_or(0, |i| (i + 1).min(last)))
+    } else if pressed(Key::ArrowUp) {
+        Some(at.saturating_sub(1))
+    } else if pressed(Key::Home) {
+        Some(0)
+    } else if pressed(Key::End) {
+        Some(last)
+    } else if pressed(Key::PageDown) {
+        Some((at + page).min(last))
+    } else if pressed(Key::PageUp) {
+        Some(at.saturating_sub(page))
+    } else {
+        None
+    };
+    if let Some(target) = target {
+        let node = rows[target].0;
+        app.tree.reveal = Some(node);
+        acts.push(Act::Select(node));
+    }
+    let (Some(node), Some(doc)) = (selected, app.doc.as_ref()) else {
+        return;
+    };
+    let open = app.tree.expanded.contains(&node) && !doc.children(node).is_empty();
+    if pressed(Key::Delete) {
+        acts.push(Act::Run("delete-node"));
+    } else if pressed(Key::Enter) {
+        acts.push(Act::Edit);
+    } else if pressed(Key::ArrowRight) {
+        if !open && !doc.children(node).is_empty() {
+            acts.push(Act::Toggle(node));
+        }
+    } else if pressed(Key::ArrowLeft) {
+        if open {
+            acts.push(Act::Toggle(node));
+        } else if doc.parent(node) != ROOT {
+            app.tree.reveal = Some(doc.parent(node));
+            acts.push(Act::Select(doc.parent(node)));
+        }
+    }
 }

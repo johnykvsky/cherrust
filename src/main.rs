@@ -1,5 +1,5 @@
 mod ui;
 
-fn main() -> gtk4::glib::ExitCode {
+fn main() -> eframe::Result {
     ui::run()
 }

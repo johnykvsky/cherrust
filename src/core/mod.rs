@@ -1,4 +1,4 @@
-//! Everything that does not need GTK.
+//! Everything that does not need a window.
 pub mod config;
 pub mod doc;
 pub mod export;

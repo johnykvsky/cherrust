@@ -17,7 +17,7 @@ jobs:
       - name: Install libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libgtksourceview-5-dev libsqlite3-dev xvfb
+          sudo apt-get install -y pkg-config libsqlite3-dev
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
@@ -39,7 +39,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
-        run: xvfb-run -a cargo test --locked
+        run: cargo test --locked
 
       - name: Test the converter script
         run: python3 tools/test_ctb2crb.py
@@ -52,7 +52,7 @@ jobs:
       - name: Install libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libgtksourceview-5-dev libsqlite3-dev
+          sudo apt-get install -y pkg-config libsqlite3-dev
 
       # The version Cargo.toml promises.
       - name: Install Rust
