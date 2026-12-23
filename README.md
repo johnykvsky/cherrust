@@ -3,7 +3,7 @@
 A fast, plain text, hierarchical note taking app for Linux, written in Rust with GTK 4.
 
 [![CI](https://github.com/johnykvsky/cherrust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/cherrust/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.0.5-brightgreen)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjohnykvsky%2Fcherrust%2Fmain%2FCargo.toml&query=%24.package.version&label=version&color=brightgreen)](CHANGELOG.md)
 ![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange?logo=rust)
 ![GUI](https://img.shields.io/badge/GUI-GTK%204-blue?logo=gtk)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
