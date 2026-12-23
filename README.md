@@ -2,10 +2,18 @@
 
 A fast, plain text, hierarchical note taking app for Linux, written in Rust with GTK 4.
 
+[![CI](https://github.com/johnykvsky/cherrust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/johnykvsky/cherrust/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-0.0.5-brightgreen)](CHANGELOG.md)
+![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange?logo=rust)
+![GUI](https://img.shields.io/badge/GUI-GTK%204-blue?logo=gtk)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Inspired by [CherryTree](https://github.com/giuspen/cherrytree), but deliberately much smaller:
 notes are **plain text, markdown or JSON**. There is no rich text, images, tables or syntax
 highlighting. cherrust is an independent project, not affiliated with CherryTree.
 See [how the two differ](COMPARISON.md).
+
+---
 
 ![Screenshot](cherrust.jpg)
 
