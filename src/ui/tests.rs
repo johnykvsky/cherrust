@@ -5,6 +5,7 @@ use super::*;
 use std::fs;
 use std::panic::UnwindSafe;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 /// Runs `test` with a new app and an empty folder, on the thread GTK uses.
 fn with_app(name: &str, test: impl FnOnce(Rc<App>, PathBuf) + Send + UnwindSafe + 'static) {
@@ -181,5 +182,85 @@ fn set_aside_changes_become_new_notes() {
         app.tree.select(&app, notes[0]);
         assert_eq!(text(&app), "lost text");
         assert!(title(&app).starts_with('*'));
+    });
+}
+
+#[test]
+fn enter_in_the_trash_restores_the_note() {
+    with_app("trash", |app, folder| {
+        let ids = document(&app, &folder.join("a.crb"), &["one", "two"]);
+        app.delete_node();
+        assert_eq!(app.editor.node(), Some(ids[0]));
+        app.run_action("trash");
+        settle();
+        let window = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.title().as_deref() == Some("Trash"))
+            .unwrap();
+        // The first row has the focus, and this is what Enter does there.
+        let row = gtk::prelude::GtkWindowExt::focus(&window).unwrap();
+        row.activate_action("list.activate-item", Some(&0u32.to_variant()))
+            .unwrap();
+        settle();
+        assert_eq!(app.editor.node(), Some(ids[1]));
+        assert!(app.with_doc(|d| d.trash().is_empty()).unwrap());
+    });
+}
+
+/// Whether the keyboard focus of the main window is in `widget`.
+fn focus_in(app: &App, widget: &impl IsA<gtk::Widget>) -> bool {
+    gtk::prelude::GtkWindowExt::focus(&app.window)
+        .is_some_and(|w| &w == widget.upcast_ref() || w.is_ancestor(widget))
+}
+
+#[test]
+fn opening_a_document_focuses_the_text_or_the_empty_tree() {
+    with_app("focus-open", |app, folder| {
+        app.window.present();
+        settle();
+        let path = folder.join("a.crb");
+        app.create(&path);
+        settle();
+        assert!(focus_in(&app, &app.tree.scroll));
+        document(&app, &path, &["one"]);
+        app.run_action("save");
+        app.tree.focus();
+        app.open(&path);
+        settle();
+        assert!(focus_in(&app, &app.editor.view));
+    });
+}
+
+#[test]
+fn node_properties_return_the_focus_to_where_it_was() {
+    with_app("focus-properties", |app, folder| {
+        document(&app, &folder.join("a.crb"), &["one", "two"]);
+        app.window.present();
+        settle();
+        for from_tree in [true, false] {
+            if from_tree {
+                app.tree.focus();
+            } else {
+                app.editor.view.grab_focus();
+            }
+            app.run_action("node-properties");
+            settle();
+            let window = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.title().as_deref() == Some("Node properties"))
+                .unwrap();
+            window.default_widget().unwrap().activate();
+            // A button acts a moment after it is activated.
+            let end = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < end {
+                settle();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!window.is_visible());
+            assert_eq!(focus_in(&app, &app.tree.scroll), from_tree);
+            assert_eq!(focus_in(&app, &app.editor.view), !from_tree);
+        }
     });
 }

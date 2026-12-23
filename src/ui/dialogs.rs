@@ -339,7 +339,11 @@ pub fn trash(app: &Rc<App>) {
     );
     root.append(&buttons);
     w.set_child(Some(&root));
+    w.set_default_widget(Some(&restore));
 
+    // Enter or a double click on a row restores it, like the button.
+    let button = restore.clone();
+    list.connect_activate(move |_, _| button.emit_clicked());
     let (a, weak) = (app.clone(), w.downgrade());
     restore.connect_clicked(move |_| {
         let Some(&(id, _)) = entries.get(selection.selected() as usize) else {
@@ -359,11 +363,12 @@ pub fn trash(app: &Rc<App>) {
             w.close();
         }
         let app = a.clone();
-        ask(
+        choose(
             &a.window,
             "Empty the trash?",
             "The deleted nodes cannot be brought back, except from a backup.",
             &["Cancel", "Empty"],
+            0,
             move |answer| {
                 if answer == 1 {
                     let selected = app.editor.node();

@@ -1,10 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.0.5
 
 ### Added
 - `"minimize_to_tray": true` shows an icon in the system tray, and Esc hides the window there
   instead of closing the app. Off by default.
+- Enter or a double click on a note in the trash restores it.
+
+### Changed
+- Enter picks the safe answer when the file was changed by another program (Keep mine, or Save As
+  instead of Overwrite) and when emptying the trash (Cancel).
+
+### Fixed
+- Opening a document puts the keyboard focus in the text, or in the tree when there are no notes. It
+  was on the New document button.
+- Changing the properties of a note from the tree keeps the focus on that note.
 
 ## 0.0.4
 

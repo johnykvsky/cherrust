@@ -92,12 +92,18 @@ impl App {
         let (title, detail) = explain(&e);
         let choices = choices(&e, leaving);
         let labels: Vec<&str> = choices.iter().map(|&(label, _)| label).collect();
+        // Enter never overwrites the other program's changes.
+        let default = choices
+            .iter()
+            .position(|&(_, c)| c == Choice::SaveAs)
+            .unwrap_or(0);
         let app = self.clone();
-        dialogs::ask(
+        dialogs::choose(
             &self.window,
             &title,
             &detail,
             &labels,
+            default,
             move |answer| match choices
                 .get(answer as usize)
                 .map_or(Choice::Cancel, |&(_, c)| c)

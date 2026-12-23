@@ -586,12 +586,14 @@ impl App {
         }
         self.ignored.set(now);
         let app = self.clone();
-        dialogs::ask(
+        // Enter keeps the changes: the question may come up while typing.
+        dialogs::choose(
             &self.window,
             "The file was changed by another program",
             "You also have unsaved changes. Reload discards them. If you keep yours, notes you have not \
              opened yet show the other program's version, and saving asks before overwriting it.",
             &["Keep mine", "Reload"],
+            0,
             move |answer| {
                 if answer == 1 {
                     app.reload();
@@ -699,6 +701,11 @@ impl App {
         };
         self.doc.replace(Some(doc));
         self.tree.load(self, expanded, first);
+        if first.is_some() {
+            self.editor.view.grab_focus();
+        } else {
+            self.tree.focus();
+        }
         self.update_title();
         self.offer_recovery();
     }
@@ -879,11 +886,17 @@ impl App {
         };
         let app = self.clone();
         dialogs::properties(&self.window, "Node properties", &current, move |p| {
+            // The tree is built again, which loses the row with the focus.
+            let in_tree = gtk::prelude::GtkWindowExt::focus(&app.window)
+                .is_some_and(|w| w.is_ancestor(&app.tree.scroll));
             app.edit_tree(|doc| {
                 doc.set_props(node, p.clone());
                 Ok(Some(node))
             });
             app.show_node(Some(node));
+            if in_tree {
+                app.tree.focus();
+            }
         });
     }
 
