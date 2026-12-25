@@ -1,4 +1,4 @@
-//! Crash recovery: with autosave off, unsaved changes are noted on disk.
+//! Crash recovery: changes that are not saved soon are noted on disk.
 
 use super::App;
 use super::dialogs::Answer;
@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How soon unsaved changes reach the recovery file.
-const RECOVERY_DELAY: Duration = Duration::from_secs(5);
+pub(super) const RECOVERY_DELAY: Duration = Duration::from_secs(5);
+/// How soon to try again when it cannot be written.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 impl App {
     pub(super) fn schedule_recovery(&mut self) {
@@ -15,9 +17,27 @@ impl App {
             .get_or_insert_with(|| Instant::now() + RECOVERY_DELAY);
     }
 
+    /// Notes the unsaved changes on disk. The status bar tells when that fails.
+    pub(super) fn write_recovery(&mut self) {
+        self.recovery_due = None;
+        self.sync();
+        let result = self.doc.as_mut().map(Doc::write_recovery);
+        let failed = matches!(result, Some(Err(_)));
+        if let Some(Err(e)) = result {
+            if !self.recovery_failed {
+                eprintln!("cannot write the recovery file: {e}");
+            }
+            self.recovery_due = Some(Instant::now() + RETRY_DELAY);
+        }
+        if std::mem::replace(&mut self.recovery_failed, failed) != failed {
+            self.ctx.request_repaint();
+        }
+    }
+
     /// The unsaved changes are no longer wanted.
     pub(super) fn discard_recovery(&mut self) {
         self.recovery_due = None;
+        self.recovery_failed = false;
         if let Some(doc) = self.doc.as_mut() {
             doc.remove_recovery();
         }

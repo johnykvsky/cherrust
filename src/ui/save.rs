@@ -4,6 +4,7 @@
 
 use super::dialogs::Answer;
 use super::files::{self, Pick};
+use super::recovery::RECOVERY_DELAY;
 use super::{App, CHECK_EVERY};
 use cherrust::core::doc::Error;
 use eframe::egui::ViewportCommand;
@@ -28,12 +29,15 @@ impl App {
         if !self.dirty {
             self.refresh_title();
         }
-        let s = &self.config.settings;
-        if !s.autosave {
+        if !self.config.settings.autosave {
             return self.schedule_recovery();
         }
         let now = Instant::now();
-        let delay = Duration::from_secs(s.autosave_delay_seconds.max(1).into());
+        let seconds = self.config.settings.autosave_delay_seconds.max(1);
+        let delay = Duration::from_secs(seconds.into());
+        if delay > RECOVERY_DELAY {
+            self.schedule_recovery();
+        }
         self.autosave = match self.autosave {
             Some((_, since)) if since.elapsed() < Duration::from_secs(10) => {
                 Some((now + delay, since))
@@ -144,7 +148,12 @@ impl App {
 
     /// Goes on with `then` once unsaved changes are saved or given up.
     pub(super) fn leave_document(&mut self, then: Then) {
-        if !self.is_dirty() {
+        let doc = self.doc.as_ref();
+        let gone = doc.is_some_and(|d| !d.is_empty() && d.disk_stamp().is_none());
+        if gone {
+            // Even without changes, this may be the only copy left.
+            self.save(false, true, then);
+        } else if !self.is_dirty() {
             // Edits that were undone may have left a recovery file.
             self.discard_recovery();
             self.finish(then);

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.1
+
+### Added
+- `--help` and `--version`. An unknown option is an error; it used to make a document of that name.
+- Shortcuts may be written as `Ctrl+S`, too. One that makes no sense is reported.
+- The status bar tells when unsaved changes cannot be protected against a crash.
+- A title bar on GNOME with Wayland.
+
+### Changed
+- A document whose file is gone is reported when saving or closing, also without changes.
+- With an autosave delay of more than 5 seconds, changes are also noted in the recovery file.
+- Notes of more than 200 KB keep fewer undo steps: 100 copies of a 1 MB note took about 190 MB.
+- The tray icon and the theme of the desktop no longer hold up the window.
+- The search result under the mouse is highlighted.
+
+### Fixed
+- Files called `notes.crb.new` are not deleted when `notes.crb` is created, saved under that name or
+  converted.
+- Exporting a note onto the open document is refused. It replaced all notes with that text.
+- A failed export leaves the old file as it was.
+- Settings and documents that are links stay links, and settings of other versions are kept.
+- A damaged `state.json` is kept as `state.json.broken`.
+- Documents whose name is not UTF-8 are remembered.
+- A change made by another program while a document is being opened is noticed.
+
 ## 0.1.0
 
 ### Changed

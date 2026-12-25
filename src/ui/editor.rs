@@ -6,6 +6,7 @@ use cherrust::core::config::Settings;
 use cherrust::core::doc::{Doc, Error, Kind};
 use eframe::egui::text::{CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat};
 use eframe::egui::text_edit::TextEditState;
+use eframe::egui::util::undoer::{self, Undoer};
 use eframe::egui::{
     self, Align, Align2, Color32, Context, Event, Frame, Id, Key, Margin, Rect, ScrollArea, Shape,
     TextBuffer, TextEdit, Ui, UiBuilder, pos2, vec2,
@@ -17,11 +18,28 @@ use std::ops::Range;
 /// Texts kept for notes not shown. Beyond this, the least recently shown ones
 /// without unsaved changes are dropped, with their undo history.
 const MAX_BUFFERS: usize = 50;
+/// Each step of the undo history is a copy of the text. This many are kept, but
+/// fewer for a long text, so that they stay within `UNDO_BYTES`.
+const MAX_UNDOS: usize = 100;
+const MIN_UNDOS: usize = 10;
+const UNDO_BYTES: usize = 20_000_000;
+/// What the histories of all kept texts may take together. Beyond this, texts
+/// are dropped as with `MAX_BUFFERS`.
+const ALL_UNDO_BYTES: usize = 100_000_000;
 const MARGIN: f32 = 6.0;
 
 struct Buffer {
     text: String,
     modified: bool,
+    /// The most undo steps its history keeps now.
+    undos: usize,
+}
+
+impl Buffer {
+    /// The most that the text and its history can take.
+    fn weight(&self) -> usize {
+        self.text.len() * self.undos
+    }
 }
 
 #[derive(Default)]
@@ -96,9 +114,11 @@ impl Editor {
             entry.insert(Buffer {
                 text: doc.body(node)?.to_string(),
                 modified: false,
+                undos: MAX_UNDOS,
             });
         }
         self.node = Some(node);
+        self.limit_undo(ctx);
         self.forget_old(ctx, doc, node);
         self.reveal = before != Some(node);
         let props = doc.get(node);
@@ -111,16 +131,17 @@ impl Editor {
         self.shown.retain(|&id| id != current);
         self.shown.push_back(current);
         let mut excess = self.buffers.len().saturating_sub(MAX_BUFFERS + 1);
+        let mut weight: usize = self.buffers.values().map(Buffer::weight).sum();
         let document = self.document;
         let (buffers, unsynced) = (&mut self.buffers, &self.unsynced);
         self.shown.retain(|&id| {
-            if excess == 0 || id == current {
+            if (excess == 0 && weight <= ALL_UNDO_BYTES) || id == current {
                 return true;
             }
             match buffers.get(&id) {
                 None => return false,
                 Some(b) if b.modified || unsynced.contains(&id) => return true,
-                Some(_) => {}
+                Some(b) => weight -= b.weight(),
             }
             buffers.remove(&id);
             doc.unload(id);
@@ -130,9 +151,32 @@ impl Editor {
                 state.clear_undoer();
                 state.store(ctx, state_id);
             }
-            excess -= 1;
+            excess = excess.saturating_sub(1);
             false
         });
+    }
+
+    /// Keeps fewer undo steps when the shown text has become long.
+    fn limit_undo(&mut self, ctx: &Context) {
+        let Some(node) = self.node else { return };
+        let id = self.id_of(node);
+        let Some(buffer) = self.buffers.get_mut(&node) else {
+            return;
+        };
+        let wanted = (UNDO_BYTES / buffer.text.len().max(1)).clamp(MIN_UNDOS, MAX_UNDOS);
+        // Not at every letter: moving the steps over takes a moment.
+        if wanted >= buffer.undos || (wanted > MIN_UNDOS && wanted > buffer.undos * 3 / 4) {
+            return;
+        }
+        buffer.undos = wanted;
+        let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+        let range = state.cursor.char_range().unwrap_or_default();
+        let old = state.undoer();
+        // The old steps go before the new ones are kept.
+        state.clear_undoer();
+        let current = (range, buffer.text.clone());
+        state.set_undoer(shorter(old, current, wanted));
+        state.store(ctx, id);
     }
 
     pub fn is_modified(&self) -> bool {
@@ -211,6 +255,7 @@ impl Editor {
         state.cursor.set_char_range(Some(after));
         state.store(ctx, id);
         self.reveal = true;
+        self.limit_undo(ctx);
         self.mark_changed();
     }
 
@@ -478,10 +523,33 @@ impl Editor {
             });
         self.position = position;
         if changed {
+            self.limit_undo(&ctx);
             self.mark_changed();
         }
         changed
     }
+}
+
+type History = Undoer<(CCursorRange, String)>;
+
+/// The same undo history with at most `steps` steps, the newest ones.
+fn shorter(mut old: History, current: (CCursorRange, String), steps: usize) -> History {
+    let mut kept = Vec::new();
+    let mut at = current;
+    while kept.len() < steps
+        && let Some(step) = old.undo(&at)
+    {
+        at = step.clone();
+        kept.push(at.clone());
+    }
+    let mut new = History::with_settings(undoer::Settings {
+        max_undos: steps,
+        ..Default::default()
+    });
+    for step in kept.iter().rev() {
+        new.add_undo(step);
+    }
+    new
 }
 
 /// Makes a step in the undo history after each typed word. egui makes them

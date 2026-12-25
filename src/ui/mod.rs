@@ -9,13 +9,16 @@ mod find;
 mod keys;
 mod recovery;
 mod save;
+mod system_theme;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod tray;
+mod tray_icon;
 mod tree;
 mod window;
 
+use cherrust::core::cli::{self, Start};
 use cherrust::core::config::{self, Config, DocState};
 use cherrust::core::doc::{Doc, Error, Kind, Props, ROOT, Recovery};
 use dialogs::{Answer, Dialog};
@@ -41,11 +44,25 @@ const CHECK_EVERY: Duration = Duration::from_secs(2);
 const BLINK_FOR: Duration = Duration::from_secs(10);
 
 pub fn run() -> eframe::Result {
+    let file = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(Start::Window(file)) => file,
+        Ok(Start::Help) => {
+            println!("{}", cli::HELP);
+            return Ok(());
+        }
+        Ok(Start::Version) => {
+            println!("cherrust {VERSION}");
+            return Ok(());
+        }
+        Err(problem) => {
+            eprintln!("cherrust: {problem}\n\n{}", cli::HELP);
+            std::process::exit(2);
+        }
+    };
     let config = Config::load();
     // Read while the window is being made.
     let fonts = theme::load_fonts(&config.settings);
     let state = config::load_state();
-    let file = std::env::args_os().nth(1).map(PathBuf::from);
     let mut viewport = ViewportBuilder::default()
         .with_title("cherrust")
         .with_app_id(APP_ID)
@@ -54,14 +71,12 @@ pub fn run() -> eframe::Result {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
         viewport = viewport.with_icon(icon);
     }
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport,
         // `check_glyphs` adds it when it is needed.
         system_font_fallback: false,
         ..Default::default()
     };
-    #[cfg(target_os = "linux")]
     if on_wayland() && config.settings.minimize_to_tray && is_set("DISPLAY") {
         use winit::platform::x11::EventLoopBuilderExtX11;
         options.event_loop_builder = Some(Box::new(|builder| {
@@ -121,6 +136,8 @@ pub struct App {
     autosave: Option<(Instant, Instant)>,
     autosave_failed: bool,
     recovery_due: Option<Instant>,
+    /// The recovery file could not be written when last tried.
+    recovery_failed: bool,
     problem: Option<(Instant, Option<&'static str>)>,
     last_input: Instant,
     tree_was_focused: bool,
@@ -130,10 +147,12 @@ pub struct App {
     can_hide: bool,
     /// The window is hidden, and the tray icon brings it back.
     in_tray: bool,
-    /// Present only while the theme is "auto".
-    system: Option<theme::System>,
+    /// Present once the theme was "auto". Its thread runs until the app ends.
+    system: Option<system_theme::System>,
     /// What "auto" meant when the theme was applied.
     system_dark: bool,
+    /// Shortcuts in the settings that make no sense, as last reported.
+    bad_shortcuts: Vec<String>,
     /// System fonts are being used for characters that our fonts lack.
     fallback: bool,
     glyphs_checked: u64,
@@ -170,6 +189,7 @@ impl App {
             autosave: None,
             autosave_failed: false,
             recovery_due: None,
+            recovery_failed: false,
             problem: None,
             last_input: Instant::now(),
             tree_was_focused: false,
@@ -179,6 +199,7 @@ impl App {
             in_tray: false,
             system: None,
             system_dark: false,
+            bad_shortcuts: Vec::new(),
             fallback: false,
             glyphs_checked: u64::MAX,
         };
@@ -187,7 +208,7 @@ impl App {
     }
 
     pub fn start(&mut self, file: Option<PathBuf>) {
-        let last = config::load_state().last_document;
+        let last = config::load_state().last_document.map(PathBuf::from);
         let reopen = self.config.settings.reopen_last_document;
         match file.or_else(|| last.filter(|p| reopen && p.exists())) {
             Some(path) if path.exists() => self.open(&path),
@@ -198,19 +219,28 @@ impl App {
     }
 
     fn apply_settings(&mut self) {
-        if self.config.settings.theme != "auto" {
-            self.system = None;
-        } else if self.system.is_none() {
-            self.system = Some(theme::System::new(&self.ctx));
+        if self.config.settings.theme == "auto" && self.system.is_none() {
+            self.system = Some(system_theme::System::follow(&self.ctx));
         }
-        self.system_dark = self.system.as_ref().is_some_and(theme::System::is_dark);
+        self.system_dark = self.is_system_dark();
         let theme = self.config.theme(self.system_dark);
         self.colors = theme::apply(&self.ctx, &theme);
-        self.keys = keys::all(&self.config.settings);
+        let (keys, bad) = keys::all(&self.config.settings);
+        self.keys = keys;
+        if bad != self.bad_shortcuts {
+            self.config.problems.extend(bad.iter().cloned());
+            self.bad_shortcuts = bad;
+        }
         if !self.config.settings.autosave {
             self.autosave = None;
         }
         self.use_tray(self.config.settings.minimize_to_tray);
+    }
+
+    /// What the desktop prefers. False if it does not say.
+    fn is_system_dark(&self) -> bool {
+        let theme = self.system.as_ref().and_then(system_theme::System::theme);
+        theme == Some(egui::Theme::Dark)
     }
 
     fn change_settings(&mut self, change: impl FnOnce(&mut config::Settings)) {
@@ -310,11 +340,12 @@ impl App {
     fn set_doc(&mut self, doc: Doc) {
         self.autosave = None;
         self.recovery_due = None;
+        self.recovery_failed = false;
         self.remember_document();
         let path = doc.path().to_path_buf();
         let saved = config::load_state()
             .documents
-            .remove(&path.display().to_string())
+            .remove(&config::document_key(&path))
             .unwrap_or_default();
         self.note_recent(&path);
         self.ignored = None;
@@ -377,7 +408,7 @@ impl App {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
         };
-        let path = doc.path().display().to_string();
+        let path = config::document_key(doc.path());
         let stored = config::update_state(|state| {
             state.documents.insert(path, entry);
         });
@@ -387,7 +418,7 @@ impl App {
     }
 
     fn remember_window(&self) {
-        let document = self.doc.as_ref().map(|d| d.path().to_path_buf());
+        let document = self.doc.as_ref().map(|d| d.path().into());
         let (size, maximized) = self.ctx.input(|i| {
             let v = i.viewport();
             (v.inner_rect.map(|r| r.size()), v.maximized)
@@ -461,6 +492,7 @@ impl App {
         let ro = if p.read_only { "  read only" } else { "" };
         let saved = match self.save_problem() {
             Some(problem) => problem,
+            None if self.dirty && self.recovery_failed => "modified, no crash protection",
             None if self.dirty => "modified",
             None => "saved",
         };
@@ -474,10 +506,7 @@ impl App {
         if !on {
             self.tray = None;
         } else if self.tray.is_none() {
-            match tray::Tray::new(&self.ctx, &self.title) {
-                Ok(tray) => self.tray = Some(tray),
-                Err(e) => eprintln!("cannot use the system tray: {e}"),
-            }
+            self.tray = tray::Tray::start(&self.ctx, &self.title);
         }
     }
 
@@ -687,11 +716,7 @@ impl App {
             self.autosave_now();
         }
         if self.recovery_due.is_some_and(|due| due <= now) {
-            self.recovery_due = None;
-            self.sync();
-            if let Some(Err(e)) = self.doc.as_mut().map(Doc::write_recovery) {
-                eprintln!("cannot write the recovery file: {e}");
-            }
+            self.write_recovery();
         }
         let watching = self.config.settings.watch_file;
         if watching && self.next_check <= now {
@@ -780,8 +805,7 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }
-        let system = self.system.as_ref();
-        if system.is_some_and(|s| s.is_dark() != self.system_dark) {
+        if self.config.settings.theme == "auto" && self.is_system_dark() != self.system_dark {
             self.apply_settings();
         }
         self.timers();

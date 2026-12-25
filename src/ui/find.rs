@@ -324,7 +324,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     let row = ui.add_sized(
                         size,
                         Button::new(f.hits[i].1.as_str())
-                            .frame(false)
+                            .frame_when_inactive(false)
                             .truncate()
                             .right_text(""),
                     );

@@ -12,6 +12,7 @@ import argparse
 import os
 import sqlite3
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
@@ -246,17 +247,17 @@ def main():
         if not args.force:
             parser.error(f"{target} exists, use --force to replace it")
 
-    temporary = target.with_name(target.name + ".new")
+    temporary = None
     try:
-        if temporary.exists():
-            temporary.unlink()
-        # As private as the original, from the start.
-        os.close(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        # A name that nothing uses yet, and readable by the owner only.
+        handle, name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+        os.close(handle)
+        temporary = Path(name)
         count, report = convert(source, temporary)
         os.chmod(temporary, source.stat().st_mode & 0o777 | 0o600)
         os.replace(temporary, target)
     except (sqlite3.Error, OSError, ValueError) as error:
-        if temporary.exists():
+        if temporary and temporary.exists():
             temporary.unlink()
         sys.exit(f"{source}: {error}")
 

@@ -1,6 +1,6 @@
 //! Shortcuts from settings.json, which are in GTK's notation.
 
-use cherrust::core::config::{SHORTCUTS, Settings};
+use cherrust::core::config::{SHORTCUTS, Settings, default_shortcut};
 use eframe::egui::{Key, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,15 +76,30 @@ impl Combo {
     }
 }
 
-pub fn all(s: &Settings) -> Vec<(Combo, &'static str)> {
-    SHORTCUTS
-        .iter()
-        .flat_map(|&(action, _)| {
-            let keys = s.accelerators(action);
-            keys.into_iter()
-                .filter_map(move |k| Some((Combo::parse(&k)?, action)))
-        })
-        .collect()
+/// The keys of all actions, and what is wrong with those in the settings.
+pub fn all(s: &Settings) -> (Vec<(Combo, &'static str)>, Vec<String>) {
+    let mut s = s.clone();
+    let mut problems = Vec::new();
+    for &(action, _) in SHORTCUTS {
+        let key = s.shortcut(action);
+        if !key.is_empty() && Combo::parse(&key).is_none() {
+            let written = s.shortcuts.remove(action).unwrap_or_default();
+            let used = match default_shortcut(action) {
+                "" => "none",
+                key => key,
+            };
+            problems.push(format!(
+                "settings.json: the shortcut \"{written}\" for \"{action}\" is not a known key. \
+                 Used instead: {used}"
+            ));
+        }
+    }
+    let keys = SHORTCUTS.iter().flat_map(|&(action, _)| {
+        let keys = s.accelerators(action);
+        keys.into_iter()
+            .filter_map(move |k| Some((Combo::parse(&k)?, action)))
+    });
+    (keys.collect(), problems)
 }
 
 #[cfg(test)]
@@ -97,7 +112,25 @@ mod tests {
         for (action, key) in SHORTCUTS {
             assert!(key.is_empty() || Combo::parse(key).is_some(), "{action}");
         }
-        assert!(all(&s).iter().any(|(_, a)| *a == "zoom-in"));
+        let (keys, problems) = all(&s);
+        assert!(keys.iter().any(|(_, a)| *a == "zoom-in"));
+        assert!(problems.is_empty());
+    }
+
+    #[test]
+    fn a_wrong_shortcut_is_reported_and_the_default_used() {
+        let mut s = Settings::default();
+        s.shortcuts.insert("save".into(), "Ctrl+Shift+W".into());
+        s.shortcuts.insert("open".into(), "Ctrl+Banana".into());
+        let (keys, problems) = all(&s);
+        let label = |action| {
+            let found = keys.iter().find(|(_, a)| *a == action);
+            found.map(|(k, _)| k.label())
+        };
+        assert_eq!(label("save").as_deref(), Some("Ctrl+Shift+W"));
+        assert_eq!(label("open").as_deref(), Some("Ctrl+O"));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("Ctrl+Banana") && problems[0].contains("open"));
     }
 
     #[test]

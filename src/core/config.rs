@@ -1,8 +1,11 @@
 //! Settings, themes and remembered state, all JSON.
 
+use super::atomic_file;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -45,7 +48,11 @@ pub struct Settings {
     pub backups: u32,
     pub reopen_last_document: bool,
     /// Action name to key, for example "save": "<Control>s". "" unbinds.
+    /// "Ctrl+S" works, too.
     pub shortcuts: BTreeMap<String, String>,
+    /// What this version does not know. It is written back, not lost.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
 }
 
 /// The icon before each node name. An unknown value makes settings.json
@@ -147,18 +154,36 @@ impl Default for Settings {
                 .iter()
                 .map(|&(a, k)| (a.to_string(), k.to_string()))
                 .collect(),
+            other: BTreeMap::new(),
         }
     }
 }
 
+/// Writes "Ctrl+Shift+S" as "<Ctrl><Shift>S", the notation of the settings.
+fn notation(key: &str) -> String {
+    let key = key.trim();
+    let split = match key.strip_suffix("++") {
+        Some(modifiers) => Some((modifiers, "plus")),
+        None => key.rsplit_once('+').filter(|_| !key.contains('<')),
+    };
+    let Some((modifiers, name)) = split else {
+        return key.into();
+    };
+    let modifiers = modifiers.split('+').map(|m| format!("<{}>", m.trim()));
+    modifiers.collect::<String>() + name.trim()
+}
+
+/// The key that an action has unless the settings say otherwise.
+pub fn default_shortcut(action: &str) -> &'static str {
+    let found = SHORTCUTS.iter().find(|(a, _)| *a == action);
+    found.map_or("", |(_, key)| key)
+}
+
 impl Settings {
-    pub fn shortcut(&self, action: &str) -> &str {
+    pub fn shortcut(&self, action: &str) -> String {
         match self.shortcuts.get(action) {
-            Some(key) => key,
-            None => SHORTCUTS
-                .iter()
-                .find(|(a, _)| *a == action)
-                .map_or("", |(_, k)| k),
+            Some(key) => notation(key),
+            None => default_shortcut(action).into(),
         }
     }
 
@@ -222,6 +247,40 @@ pub struct DocState {
     pub used: u64,
 }
 
+/// A path in JSON: a string, or a list of bytes if it is not UTF-8.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredPath {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl From<&Path> for StoredPath {
+    fn from(path: &Path) -> Self {
+        match path.to_str() {
+            Some(text) => StoredPath::Text(text.into()),
+            None => StoredPath::Bytes(path.as_os_str().as_bytes().into()),
+        }
+    }
+}
+
+impl From<StoredPath> for PathBuf {
+    fn from(path: StoredPath) -> Self {
+        match path {
+            StoredPath::Text(text) => text.into(),
+            StoredPath::Bytes(bytes) => OsString::from_vec(bytes).into(),
+        }
+    }
+}
+
+/// The name of a document in `State::documents`, different for each path.
+pub fn document_key(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.into(),
+        None => format!("{path:?}"),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -230,7 +289,7 @@ pub struct State {
     pub maximized: bool,
     pub pane: i32,
     pub tree_visible: bool,
-    pub last_document: Option<PathBuf>,
+    pub last_document: Option<StoredPath>,
     pub documents: BTreeMap<String, DocState>,
 }
 
@@ -279,9 +338,8 @@ pub fn write<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.new");
-    fs::write(&tmp, serde_json::to_string_pretty(value)? + "\n")?;
-    fs::rename(tmp, path)
+    let text = serde_json::to_string_pretty(value)? + "\n";
+    atomic_file::write(path, text.as_bytes())
 }
 
 pub struct Config {
@@ -322,9 +380,10 @@ impl Config {
 
     pub fn save(&mut self) {
         if self.writable
-            && let Err(e) = write(&config_dir().join("settings.json"), &self.settings)
+            && let path = config_dir().join("settings.json")
+            && let Err(e) = write(&path, &self.settings)
         {
-            self.problems.push(e.to_string());
+            self.problems.push(format!("{}: {e}", path.display()));
         }
     }
 
@@ -380,10 +439,21 @@ const DOCUMENTS_MAX: usize = 100;
 /// Recently opened documents, newest first. Kept in its own file and read
 /// each time, so that several windows do not overwrite each other's entries.
 pub fn recent() -> Vec<PathBuf> {
-    read(&state_dir().join("recent.json"))
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    let stored: Vec<StoredPath> = read_state(&state_dir().join("recent.json"));
+    stored.into_iter().map(PathBuf::from).collect()
+}
+
+/// Reads what the app remembers. A damaged file is kept under another name:
+/// the next change would overwrite it.
+fn read_state<T: Default + DeserializeOwned>(path: &Path) -> T {
+    match read(path) {
+        Ok(value) => value.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("cannot read what was remembered: {e}");
+            let _ = fs::rename(path, path.with_extension("json.broken"));
+            T::default()
+        }
+    }
 }
 
 pub fn add_recent(path: &Path) -> std::io::Result<()> {
@@ -391,18 +461,16 @@ pub fn add_recent(path: &Path) -> std::io::Result<()> {
     list.retain(|p| p != path);
     list.insert(0, path.to_path_buf());
     list.truncate(RECENT_MAX);
+    let list: Vec<StoredPath> = list.iter().map(|p| p.as_path().into()).collect();
     write(&state_dir().join("recent.json"), &list)
 }
 
 pub fn clear_recent() -> std::io::Result<()> {
-    write(&state_dir().join("recent.json"), &Vec::<PathBuf>::new())
+    write(&state_dir().join("recent.json"), &Vec::<StoredPath>::new())
 }
 
 pub fn load_state() -> State {
-    read(&state_dir().join("state.json"))
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    read_state(&state_dir().join("state.json"))
 }
 
 /// Changes the stored state. It is read again first, so that several windows
@@ -466,6 +534,37 @@ mod tests {
             s.accelerators("zoom-in"),
             ["<Control>plus", "<Control>KP_Add"]
         );
+    }
+
+    #[test]
+    fn keys_may_be_written_with_plus_signs() {
+        let is = |key, same| assert_eq!(notation(key), same);
+        is("Ctrl+S", "<Ctrl>S");
+        is("Ctrl + Shift + s", "<Ctrl><Shift>s");
+        is("Ctrl++", "<Ctrl>plus");
+        is("<Control>plus", "<Control>plus");
+        is("F2", "F2");
+        is("", "");
+    }
+
+    #[test]
+    fn unknown_settings_are_kept() {
+        let json = r#"{"theme": "light", "from_a_newer_version": [1, 2]}"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.theme, "light");
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""from_a_newer_version":[1,2]"#), "{json}");
+    }
+
+    #[test]
+    fn any_path_can_be_stored() {
+        let odd = PathBuf::from(OsString::from_vec(b"/a/\xff.crb".to_vec()));
+        let json = |p: &Path| serde_json::to_string(&StoredPath::from(p)).unwrap();
+        assert_eq!(json(Path::new("/a/ż.crb")), "\"/a/ż.crb\"");
+        let back: StoredPath = serde_json::from_str(&json(&odd)).unwrap();
+        assert_eq!(PathBuf::from(back), odd);
+        let other = PathBuf::from(OsString::from_vec(b"/a/\xfe.crb".to_vec()));
+        assert_ne!(document_key(&odd), document_key(&other));
     }
 
     #[test]

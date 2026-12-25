@@ -1,6 +1,7 @@
 //! Writing notes out as ordinary files.
 
-use super::doc::{Doc, Kind, ROOT, Result};
+use super::atomic_file;
+use super::doc::{Doc, Error, Kind, ROOT, Result};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -32,9 +33,12 @@ pub fn file_stem(name: &str) -> String {
     }
 }
 
-/// Writes one node to `path`, replacing it.
+/// Writes one node to `path`, replacing it, unless it is the document itself.
 pub fn node(doc: &Doc, id: i64, path: &Path) -> Result<()> {
-    fs::write(path, doc.read_body(id)?.as_bytes())?;
+    if doc.is_own_file(path) {
+        return Err(Error::OwnFile);
+    }
+    atomic_file::write(path, doc.read_body(id)?.as_bytes())?;
     Ok(())
 }
 

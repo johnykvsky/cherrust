@@ -93,7 +93,7 @@ sudo dnf install rust cargo gcc make pkgconf-pkg-config sqlite-devel
 ```sh
 make build                  # optimised build
 make run FILE=notes.crb     # created if it does not exist
-make check                  # clippy and tests
+make check                  # formatting, clippy and tests, as in CI
 make install                # to ~/.local: app, icon, menu entry, .crb file type
 make                        # list all targets
 ```
@@ -106,10 +106,12 @@ your desktop. Most desktops install both.
   written about a second after you pause.
 - If the file cannot be saved (it was moved or deleted, is read only, or another program changed
   it), you are offered Save As, and when closing also Discard. The status bar shows the reason.
+  A missing file is reported when you save or close even if you changed nothing.
 - Rename a note with F2 or right click → Rename / Properties.
 - Find in all notes: Ctrl+Shift+F.
 - Take back a move with Ctrl+Z while the tree has focus, or Tree → Undo Move.
-- With autosave off, unsaved changes are noted in `notes.crb.recovery` within a few seconds.
+- With autosave off, or a delay of more than 5 seconds, unsaved changes are noted in
+  `notes.crb.recovery` within a few seconds. The status bar tells if that is not possible.
   If the app stops before you save, it offers to restore them the next time. If the document has
   changed since, they are kept in `notes.crb.recovery-old`, and File → Import Recovered Notes adds
   their texts as new notes.
@@ -136,13 +138,17 @@ your desktop. Most desktops install both.
 |---------|------------------------|
 | `theme` | `"dark"`, `"light"`, `"auto"` (follow the system) or the name of your own theme |
 | `tree_icons` | `"stars"`, `"type"`, `"none"` |
-| `autosave` | `false`, `true` |
+| `autosave` | `false`, `true`; the pause before it is `autosave_delay_seconds` |
 | `watch_file` | `false`, `true`: reload when another program changes the file |
 | `continue_lists` | `true`, `false` |
 | `close_on_escape` | `true`, `false` |
 | `minimize_to_tray` | `false`, `true`: show a tray icon, and let Esc hide the window there |
 
-Edits to the file apply at the next start, or when you toggle a view option.
+Edits to the file apply at the next start, or when you toggle a view option. Shortcuts are written
+as `"<Control>s"` or `"Ctrl+S"`; one that makes no sense is reported, and the default used. The file
+may be a link, for example to your dotfiles.
+
+A note's undo history has up to 100 steps, fewer for notes of more than 200 KB.
 
 ## Coming from CherryTree
 cherrust does not open CherryTree files. A separate script converts SQLite documents (`.ctb`);

@@ -7,10 +7,11 @@
 mod recovery;
 pub use recovery::{Found, Recovery};
 
+use super::atomic_file::{create_beside, resolve};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +55,8 @@ pub enum Error {
     NoSuchNote,
     NotADocument,
     NewerVersion,
+    /// The document itself was chosen as the target of an export.
+    OwnFile,
 }
 
 impl std::fmt::Display for Error {
@@ -69,6 +72,7 @@ impl std::fmt::Display for Error {
                 "the note is not in the file; another program may have deleted it"
             ),
             Error::NotADocument => write!(f, "not a cherrust document"),
+            Error::OwnFile => write!(f, "this file is the open document"),
             Error::NewerVersion => {
                 write!(f, "the document was made by a newer version of cherrust")
             }
@@ -223,14 +227,8 @@ fn replace_file(
     mode: Option<u32>,
     fill: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let tmp = with_suffix(path, ".new");
-    let _ = fs::remove_file(&tmp);
+    let (tmp, _) = create_beside(path, if mode.is_some() { 0o600 } else { 0o666 })?;
     let write = || {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(if mode.is_some() { 0o600 } else { 0o666 })
-            .open(&tmp)?;
         fill(&tmp)?;
         if let Some(mode) = mode {
             // Some file systems have no permissions to set.
@@ -268,9 +266,10 @@ fn connect(path: &Path) -> Result<Connection> {
 }
 
 impl Doc {
-    /// Creates an empty document, replacing any file at `path`.
+    /// Creates an empty document, replacing any file at `path`. If that is a
+    /// link, it stays one.
     pub fn create(path: &Path) -> Result<Doc> {
-        replace_file(path, None, initialise)?;
+        replace_file(&resolve(path), None, initialise)?;
         Doc::open(path)
     }
 
@@ -284,6 +283,9 @@ impl Doc {
             return Err(Error::NewerVersion);
         }
         let read_only = db.is_readonly(MAIN_DB)?;
+        // Before reading the notes, so that no later change is missed, but
+        // after the first query, which may have repaired the file.
+        let stamp = stamp(path);
 
         let mut nodes = HashMap::new();
         let mut stmt = db.prepare(
@@ -324,7 +326,7 @@ impl Doc {
             moves: Vec::new(),
             recovery: None,
             next_id,
-            stamp: stamp(path),
+            stamp,
             backed_up: false,
             read_only,
             mode: mode(path),
@@ -387,6 +389,13 @@ impl Doc {
     /// The absolute path of the file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// True if `path` is the file of this document, however it is spelled.
+    pub fn is_own_file(&self, path: &Path) -> bool {
+        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let own = id(&self.path);
+        absolute(path) == self.path || (own.is_some() && id(path) == own)
     }
 
     /// True when the file could not be written when it was opened or last saved.
@@ -790,12 +799,12 @@ impl Doc {
     /// `force` overwrites changes made by others, after backing up their version.
     /// A missing file is not recreated: use `save_as` for that.
     pub fn save(&mut self, backups: u32, force: bool) -> Result<()> {
+        if self.disk_stamp().is_none() {
+            return Err(Error::Missing);
+        }
         if !self.is_dirty() {
             self.remove_recovery();
             return Ok(());
-        }
-        if self.disk_stamp().is_none() {
-            return Err(Error::Missing);
         }
         let outside = self.changed_on_disk();
         if outside && !force {
@@ -892,6 +901,7 @@ impl Doc {
     }
 
     /// Writes the document, with pending changes, to a new file and switches to it.
+    /// A link at `path` stays one, and the file it leads to is replaced.
     /// If that fails, the document and any file at `path` stay as they were.
     /// This also works when the current file is gone: the new one is then
     /// written from memory. Returns the number of notes whose text was never
@@ -907,7 +917,7 @@ impl Doc {
             self.save(0, false)?;
             return Ok(0);
         }
-        replace_file(&path, mode(&self.path).or(self.mode), |tmp| {
+        replace_file(&resolve(&path), mode(&self.path).or(self.mode), |tmp| {
             if source {
                 copy_into(&connect(&self.path)?, tmp)?;
             } else {

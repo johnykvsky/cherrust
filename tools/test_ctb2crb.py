@@ -109,6 +109,14 @@ class Convert(unittest.TestCase):
         self.assertEqual(self.target.read_text(), "precious")
         self.assertEqual(self.run_script("--force").returncode, 0)
 
+    def test_other_files_are_left_alone(self):
+        make_ctb(self.source, [(1, 0, 0, 0, "a", "text", "plain-text", "", 0, 0)])
+        mine = self.target.with_name("notes.crb.new")
+        mine.write_text("my own file")
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assertEqual(mine.read_text(), "my own file")
+        self.assertEqual(len(list(self.target.parent.iterdir())), 3)
+
     def test_the_copy_is_as_private_as_the_original(self):
         make_ctb(self.source, [(1, 0, 1, 0, "a", "", "plain-text", "", 0, 0)])
         self.source.chmod(0o600)

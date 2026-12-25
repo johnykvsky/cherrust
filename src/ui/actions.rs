@@ -177,12 +177,7 @@ impl App {
                 s.editor_font_size = config::Settings::default().editor_font_size;
             }),
             "open-config" => {
-                let open = if cfg!(target_os = "macos") {
-                    "open"
-                } else {
-                    "xdg-open"
-                };
-                let opened = std::process::Command::new(open)
+                let opened = std::process::Command::new("xdg-open")
                     .arg(config::config_dir())
                     .spawn();
                 if let Err(e) = opened {

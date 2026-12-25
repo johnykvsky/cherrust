@@ -17,7 +17,7 @@ jobs:
       - name: Install libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libsqlite3-dev
+          sudo apt-get install -y pkg-config libsqlite3-dev dbus-daemon
 
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
@@ -32,17 +32,12 @@ jobs:
           key: check-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: check-${{ runner.os }}-
 
-      - name: Formatting
-        run: cargo fmt --check
+      # The same commands as `make check` on your computer.
+      - name: Formatting and clippy
+        run: make lint
 
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --locked
-
-      - name: Test the converter script
-        run: python3 tools/test_ctb2crb.py
+      - name: Tests
+        run: make test
 
   minimum-rust:
     runs-on: ubuntu-24.04
@@ -72,3 +67,24 @@ jobs:
 
       - name: Check
         run: cargo check --locked
+
+  # Known security problems in the dependencies (rustsec.org).
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: audit-${{ runner.os }}
+
+      - name: cargo audit
+        run: |
+          command -v cargo-audit || cargo install --locked cargo-audit
+          cargo audit

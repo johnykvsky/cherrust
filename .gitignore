@@ -9,6 +9,9 @@
 *.ctz
 *.crb.new
 *.json.new
+# Temporary files, normally gone at once
+*.crb.*.tmp
+*.json.*.tmp
 # Unsaved changes kept for crash recovery
 *.recovery
 *.recovery-old*

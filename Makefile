@@ -13,7 +13,7 @@ MIMEDIR = $(DATADIR)/mime
 ICONDIR = $(DATADIR)/icons/hicolor
 
 .DEFAULT_GOAL := help
-.PHONY: help build debug run test lint fmt check bench packages install uninstall clean
+.PHONY: help build debug run test lint fmt check bench install uninstall clean
 
 help: ## List targets
 	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-10s %s\n", $$1, $$2}'
@@ -28,11 +28,12 @@ run: ## Build and start; open a document with FILE=notes.crb
 	$(CARGO) run --release -- $(if $(FILE),"$(FILE)")
 
 test: ## Run the tests
-	$(CARGO) test
+	$(CARGO) test --locked
 	python3 tools/test_ctb2crb.py
 
-lint: ## Run clippy
-	$(CARGO) clippy --all-targets
+lint: ## Check formatting and common mistakes, as CI does
+	$(CARGO) fmt --check
+	$(CARGO) clippy --all-targets --locked -- -D warnings
 
 fmt: ## Format the sources
 	$(CARGO) fmt
@@ -42,9 +43,6 @@ check: lint test ## Lint and test
 bench: ## Time the storage and search on a generated 60 MB document
 	@dir=$$(mktemp -d) && $(CARGO) run --release --example bench -- "$$dir/bench.crb"; \
 	status=$$?; rm -rf "$$dir"; exit $$status
-
-packages: ## List newer versions of our dependencies (changes nothing)
-	@sh scripts/packages.sh
 
 install: build ## Install app, icon, menu entry and .crb file type (PREFIX=~/.local)
 	install -Dm755 $(BIN) "$(BINDIR)/cherrust"

@@ -6,10 +6,7 @@ use eframe::egui::{
 };
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::JoinHandle;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
 
 /// Size of the menus and dialogs.
 const UI_SIZE: f32 = 14.0;
@@ -189,93 +186,4 @@ pub fn apply(ctx: &egui::Context, t: &Theme) -> Colors {
         style.interaction.selectable_labels = false;
     });
     c
-}
-
-/// The desktop's light or dark preference, followed while this exists.
-pub struct System {
-    dark: Arc<AtomicBool>,
-}
-
-impl System {
-    pub fn new(ctx: &egui::Context) -> System {
-        let dark = Arc::new(AtomicBool::new(false));
-        #[cfg(target_os = "linux")]
-        follow(ctx.clone(), dark.clone());
-        #[cfg(not(target_os = "linux"))]
-        dark.store(ctx.system_theme() == Some(egui::Theme::Dark), Relaxed);
-        System { dark }
-    }
-
-    pub fn is_dark(&self) -> bool {
-        self.dark.load(Relaxed)
-    }
-}
-
-/// Stores the preference in `dark`, now and each time it changes.
-#[cfg(target_os = "linux")]
-fn follow(ctx: egui::Context, dark: Arc<AtomicBool>) {
-    use zbus::blocking::{Proxy, connection};
-    // A portal that hangs must not keep the window from opening.
-    let bus = connection::Builder::session()
-        .and_then(|b| b.method_timeout(Duration::from_secs(1)).build())
-        .ok();
-    let proxy = |name, path, interface| Proxy::new(bus.as_ref()?, name, path, interface).ok();
-    let portal = proxy(
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-    );
-    // The portal does not tell about the GTK theme.
-    let settings = proxy(
-        "ca.desrt.dconf",
-        "/ca/desrt/dconf/Writer/user",
-        "ca.desrt.dconf.Writer",
-    );
-    dark.store(prefers_dark(portal.as_ref()), Relaxed);
-    for (source, signal) in [(portal.clone(), "SettingChanged"), (settings, "Notify")] {
-        let Some(source) = source else { continue };
-        let (ctx, portal, dark) = (ctx.clone(), portal.clone(), Arc::downgrade(&dark));
-        // Ends at the first change after nobody else has `dark`.
-        std::thread::spawn(move || {
-            let Ok(changes) = source.receive_signal(signal) else {
-                return;
-            };
-            for _ in changes {
-                let now = prefers_dark(portal.as_ref());
-                let Some(dark) = dark.upgrade() else { return };
-                if dark.swap(now, Relaxed) != now {
-                    ctx.request_repaint();
-                }
-            }
-        });
-    }
-}
-
-/// An explicit choice, or else what the name of the GTK theme says.
-#[cfg(target_os = "linux")]
-fn prefers_dark(portal: Option<&zbus::blocking::Proxy>) -> bool {
-    let choice = portal.and_then(|p| {
-        let key = ("org.freedesktop.appearance", "color-scheme");
-        let value: zbus::zvariant::OwnedValue = p.call("ReadOne", &key).ok()?;
-        u32::try_from(value).ok()
-    });
-    match choice {
-        Some(1) => return true,
-        Some(2) => return false,
-        _ => {}
-    }
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let schema = if desktop.contains("Cinnamon") {
-        "org.cinnamon.desktop.interface"
-    } else {
-        "org.gnome.desktop.interface"
-    };
-    let out = Command::new("gsettings")
-        .args(["get", schema, "gtk-theme"])
-        .output();
-    out.is_ok_and(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .to_lowercase()
-            .contains("dark")
-    })
 }

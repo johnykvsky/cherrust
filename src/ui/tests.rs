@@ -1,5 +1,6 @@
 //! Tests of the whole window, drawn into memory: no display is needed.
 
+use super::files::Pick;
 use super::*;
 use eframe::egui::{Event, Key, Modifiers, RawInput, Rect, pos2};
 use std::fs;
@@ -514,4 +515,185 @@ fn the_window_comes_back_without_a_tray() {
     w.app.in_tray = true;
     w.settle();
     assert!(!w.app.in_tray);
+}
+
+/// A note's text goes to a file, but never over the notes themselves.
+#[test]
+fn an_export_does_not_replace_the_open_document() {
+    let mut w = Window::new("export-own");
+    let (path, ids) = w.document("a.crb", &["one"]);
+    w.type_text("hello");
+    w.run("save");
+    let link = w.folder.join("link.txt");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    for target in [&path, &link] {
+        w.app.picked(Pick::ExportNode(ids[0]), target.clone());
+        assert_eq!(w.asks(), Some("Export failed"));
+        w.app.dialogs.clear();
+    }
+    assert_eq!(Doc::open(&path).unwrap().body(ids[0]).unwrap(), "hello");
+    let other = w.folder.join("one.txt");
+    w.app.picked(Pick::ExportNode(ids[0]), other.clone());
+    assert_eq!(w.asks(), None);
+    assert_eq!(fs::read_to_string(other).unwrap(), "hello");
+}
+
+#[test]
+fn a_deleted_file_is_noticed_without_changes() {
+    let mut w = Window::new("gone");
+    let (path, _) = w.document("a.crb", &["one"]);
+    w.run("save");
+    fs::remove_file(&path).unwrap();
+    w.run("save");
+    assert_eq!(w.asks(), Some("The document file is gone"));
+    w.app.dialogs.clear();
+    w.run("quit");
+    assert_eq!(w.asks(), Some("The document file is gone"));
+    assert!(!w.app.closing);
+    // There is a way out, too.
+    w.app.answer(Answer::Discard(Then::Quit));
+    assert!(w.app.closing);
+}
+
+#[test]
+fn an_empty_document_without_a_file_does_not_ask() {
+    let mut w = Window::new("gone-empty");
+    let (path, _) = w.document("a.crb", &[]);
+    fs::remove_file(&path).unwrap();
+    w.run("quit");
+    assert!(w.app.closing);
+}
+
+#[test]
+fn a_failing_recovery_file_is_shown_and_tried_again() {
+    let mut w = Window::new("recovery-fails");
+    let (path, _) = w.document("a.crb", &["one"]);
+    w.run("save");
+    // Not by permissions, which do not stop root.
+    let blocker = path.with_file_name("a.crb.recovery.new");
+    fs::create_dir(&blocker).unwrap();
+    w.type_text("hello");
+    w.app.recovery_due = Some(Instant::now());
+    w.settle();
+    assert!(w.app.status().ends_with("no crash protection"));
+    assert!(w.app.recovery_due.is_some(), "tries again");
+    fs::remove_dir(&blocker).unwrap();
+    w.app.recovery_due = Some(Instant::now());
+    w.settle();
+    assert!(w.app.status().ends_with("modified"));
+    assert!(w.app.doc.as_ref().unwrap().recovery_path().exists());
+}
+
+#[test]
+fn a_long_autosave_delay_is_bridged_by_the_recovery_file() {
+    let mut w = Window::new("slow-autosave");
+    w.document("a.crb", &["one"]);
+    w.run("toggle-autosave");
+    w.run("save");
+    w.app.recovery_due = None;
+    w.type_text("a");
+    assert!(w.app.autosave.is_some() && w.app.recovery_due.is_none());
+    w.app.config.settings.autosave_delay_seconds = 300;
+    w.type_text("b");
+    assert!(w.app.autosave.is_some() && w.app.recovery_due.is_some());
+}
+
+#[test]
+fn settings_stay_a_link_and_damaged_state_is_kept() {
+    let mut w = Window::new("links");
+    let settings = config::config_dir().join("settings.json");
+    let real = w.folder.join("dotfile.json");
+    fs::rename(&settings, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &settings).unwrap();
+    let wrap = w.app.config.settings.line_wrap;
+    w.run("toggle-wrap");
+    assert!(fs::symlink_metadata(&settings).unwrap().is_symlink());
+    let text = fs::read_to_string(&real).unwrap();
+    assert!(text.contains(&format!("\"line_wrap\": {}", !wrap)));
+
+    let state = config::state_dir().join("state.json");
+    fs::create_dir_all(config::state_dir()).unwrap();
+    fs::write(&state, "{oops").unwrap();
+    w.app.remember_window();
+    let kept = fs::read_to_string(state.with_extension("json.broken")).unwrap();
+    assert_eq!(kept, "{oops");
+    assert!(fs::read_to_string(&state).unwrap().contains("width"));
+}
+
+#[test]
+fn documents_with_any_name_are_remembered() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut w = Window::new("odd-name");
+    let name = std::ffi::OsString::from_vec(b"a\xff.crb".to_vec());
+    let path = w.folder.join(name);
+    w.app.create(&path);
+    w.app
+        .edit_tree(|d| Ok(Some(d.add_child(ROOT, "one", Kind::Text))));
+    w.run("save");
+    w.app.tree_visible = false;
+    w.app.finish(Then::Quit);
+    let state = config::load_state();
+    assert!(!state.tree_visible);
+    assert_eq!(state.last_document.map(PathBuf::from), Some(path.clone()));
+    assert_eq!(config::recent(), std::slice::from_ref(&path));
+    w.app.doc = None;
+    w.app.start(None);
+    assert_eq!(w.app.doc.as_ref().unwrap().path(), path);
+}
+
+#[test]
+fn a_wrong_shortcut_is_reported_once() {
+    let mut w = Window::new("wrong-key");
+    let json = r#"{"theme": "dark", "shortcuts": {"save": "Ctrl+Nothing"}}"#;
+    fs::write(config::config_dir().join("settings.json"), json).unwrap();
+    w.run("toggle-wrap");
+    assert_eq!(
+        w.asks(),
+        Some("Configuration problem, using defaults"),
+        "reported"
+    );
+    assert_eq!(w.app.key_label("save"), "Ctrl+S");
+    w.app.dialogs.clear();
+    w.run("toggle-wrap");
+    assert_eq!(w.asks(), None);
+}
+
+#[test]
+fn long_notes_keep_fewer_undo_steps() {
+    let mut w = Window::new("undo-size");
+    w.document("a.crb", &["one"]);
+    let ctx = w.app.ctx.clone();
+    let steps = |w: &mut Window| {
+        let mut n = 0;
+        while n < 200 && w.app.editor.step_history(&ctx, false) {
+            n += 1;
+        }
+        n
+    };
+    let type_steps = |w: &mut Window, start: &str| {
+        for i in 0..150 {
+            let text = format!("{start}{i}");
+            w.app.editor.replace_text(&ctx, text, 0..0);
+        }
+    };
+    type_steps(&mut w, "short ");
+    assert!(steps(&mut w) >= 90);
+    type_steps(&mut w, &"long ".repeat(200_000));
+    let n = steps(&mut w);
+    assert!((15..=20).contains(&n), "{n} steps of 1 MB");
+}
+
+/// Making a note long must not lose the way back.
+#[test]
+fn a_big_paste_can_be_undone() {
+    let mut w = Window::new("undo-paste");
+    w.document("a.crb", &["one"]);
+    let ctx = w.app.ctx.clone();
+    w.type_text("before ");
+    w.event(Event::Paste("x".repeat(3_000_000)));
+    assert!(w.text().len() > 3_000_000);
+    w.app.editor.step_history(&ctx, false);
+    assert_eq!(w.text(), "before ");
+    w.app.editor.step_history(&ctx, true);
+    assert!(w.text().len() > 3_000_000);
 }

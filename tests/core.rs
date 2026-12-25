@@ -406,7 +406,12 @@ fn a_failed_save_as_changes_nothing() {
     assert!(d.save_as(&target).is_err());
     assert_eq!(d.path(), path);
     assert!(d.is_dirty());
-    assert!(!tmp("stay-folder.crb.new").exists());
+    let folder = path.parent().unwrap();
+    let left = fs::read_dir(folder).unwrap().flatten().filter(|e| {
+        let name = e.file_name();
+        name.to_string_lossy().starts_with("stay-folder.crb.")
+    });
+    assert_eq!(left.count(), 0, "no temporary file stays");
     d.save(0, false).unwrap();
 }
 
@@ -642,4 +647,47 @@ fn unloaded_texts_are_read_again_and_unsaved_ones_stay() {
     d.unload(a);
     assert_eq!(d.read_body(a).unwrap(), "unsaved");
     assert_eq!(d.body(a).unwrap(), "unsaved");
+}
+
+#[test]
+fn files_that_look_like_ours_are_left_alone() {
+    let path = tmp("names.crb");
+    let mine = tmp("names.crb.new");
+    fs::write(&mine, "my own file").unwrap();
+    let mut d = Doc::create(&path).unwrap();
+    d.add_child(ROOT, "a", Kind::Text);
+    d.save(3, false).unwrap();
+    d.save_as(&path.with_file_name("names2.crb")).unwrap();
+    d.save_as(&path).unwrap();
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "my own file");
+}
+
+#[test]
+fn links_stay_links() {
+    let (target, link) = (tmp("linked.crb"), tmp("the-link.crb"));
+    // The file it leads to does not exist yet.
+    std::os::unix::fs::symlink("linked.crb", &link).unwrap();
+    Doc::create(&link).unwrap();
+    assert!(target.is_file());
+    let mut d = Doc::create(&tmp("source.crb")).unwrap();
+    let a = d.add_child(ROOT, "a", Kind::Text);
+    d.save_as(&link).unwrap();
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(Doc::open(&target).unwrap().walk(), [a]);
+}
+
+#[test]
+fn an_export_is_written_beside_the_old_file_first() {
+    let path = tmp("export-keeps.crb");
+    let mut d = Doc::create(&path).unwrap();
+    let a = d.add_child(ROOT, "a", Kind::Text);
+    d.set_body(a, "new".into());
+    let target = tmp("export-keeps.txt");
+    fs::write(&target, "old").unwrap();
+    // A hard link: a file that is replaced leaves the other name as it was.
+    let other = tmp("export-keeps-2.txt");
+    fs::hard_link(&target, &other).unwrap();
+    export::node(&d, a, &target).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "old", "not in place");
 }
