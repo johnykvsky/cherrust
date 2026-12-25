@@ -95,6 +95,7 @@ make build                  # optimised build
 make run FILE=notes.crb     # created if it does not exist
 make check                  # formatting, clippy and tests, as in CI
 make install                # to ~/.local: app, icon, menu entry, .crb file type
+make uninstall              # removes them again; settings are kept
 make                        # list all targets
 ```
 
